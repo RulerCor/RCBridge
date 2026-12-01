@@ -130,6 +130,11 @@ def _bridge_loop(bridge, *, wait_for_werc=False):
             state.ob_thread = thread
             log.info("[Web] 已启动")
 
+        if config.MESSAGE_SOURCE == 'werc':
+            from werc_directory import refresh_loop
+            threading.Thread(target=refresh_loop, args=(bridge.stop_requested,),
+                             name='werc-directory', daemon=True).start()
+
         while not bridge.stop_requested.is_set():
             try:
                 bridge.listen_sse()
@@ -141,6 +146,7 @@ def _bridge_loop(bridge, *, wait_for_werc=False):
             if bridge.stop_requested.wait(10):
                 break
     finally:
+        bridge.stop_requested.set()
         with state.run_lock, state.bridge_lock:
             # 停止后若已再次启动，旧探测不能清除新实例的状态。
             if state.bridge_instance is bridge:

@@ -21,6 +21,7 @@ import requests
 
 import state
 import config
+from werc_directory import current_account, display_name, roster
 
 log = logging.getLogger("ob11-bridge")
 
@@ -75,6 +76,9 @@ def _api_get_login_info(_params: dict) -> dict:
 
 def _api_get_group_info(params: dict) -> dict:
     gid = int(params.get("group_id") or 0)
+    if config.MESSAGE_SOURCE == 'werc':
+        name = next((item['group_name'] for item in _werc_groups() if item['group_id'] == gid), '')
+        return {"group_id": gid, "group_name": name, "group_memo": "", "group_create_time": 0, "group_level": 0}
     username = state.get_session_id(gid) or ""
     name = state.get_contact(gid) or state.get_chat_name(username) or str(gid)
     # 微信群名可能带 "(13)" 成员数后缀，往回给的时候去掉
@@ -111,7 +115,14 @@ def _api_get_group_member_list(params: dict) -> list:
     return out
 
 
+def _werc_groups() -> list:
+    return [{"group_id": state._wxid_to_int(username), "group_name": display_name(row)}
+            for username, row in roster.snapshot(current_account()).items() if row['kind'] == 'group']
+
+
 def _api_get_group_list(_params: dict) -> list:
+    if config.MESSAGE_SOURCE == 'werc':
+        return _werc_groups()
     out = []
     from people import _group_display_names
     for username, name in _group_display_names().items():
@@ -123,30 +134,14 @@ def _api_get_group_list(_params: dict) -> list:
     return out
 
 
-def read_friend_directory() -> list:
-    if config.MESSAGE_SOURCE != 'werc':
-        return []
-    from werc_adapter import WeRC
-    source = WeRC.from_config(config.config)
-    friends = {}
-    for row in source.fetch_friends():
-        if not isinstance(row, dict):
-            continue
-        username = row.get('username')
-        if (not isinstance(username, str) or not username or username != username.strip()
-                or username.endswith(('@chatroom', '@im.chatroom'))):
-            continue
-        nickname, remark = row.get('nickname'), row.get('remark')
-        friends[username] = {
-            'user_id': state._wxid_to_int(username),
-            'nickname': nickname if isinstance(nickname, str) else '',
-            'remark': remark if isinstance(remark, str) else '',
-        }
-    return list(friends.values())
-
-
 def _api_get_friend_list(_params: dict) -> list:
-    return read_friend_directory()
+    return [{'user_id': state._wxid_to_int(username), 'nickname': row['nickname'], 'remark': row['remark']}
+            for username, row in roster.snapshot(current_account()).items() if row['kind'] == 'friend']
+
+
+def _api_get_conversation_directory(_params: dict) -> list:
+    return [{'kind': row['kind'], 'onebot_id': state._wxid_to_int(username), 'display_name': display_name(row)}
+            for username, row in roster.snapshot(current_account()).items()]
 
 
 def _api_get_stranger_info(params: dict) -> dict:
@@ -189,6 +184,7 @@ _READ_API = {
     "get_group_member_list": _api_get_group_member_list,
     "get_group_list": _api_get_group_list,
     "get_friend_list": _api_get_friend_list,
+    "get_conversation_directory": _api_get_conversation_directory,
     "get_stranger_info": _api_get_stranger_info,
     "get_msg": _api_get_msg,
 }
@@ -416,19 +412,10 @@ async def _handle_ob_api(data: dict):
     handler = _READ_API.get(action)
     if handler is not None:
         try:
-            if action == 'get_friend_list':
-                resp_data['data'] = await asyncio.to_thread(handler, params)
-                log.debug('[OB11] get_friend_list -> %d entries', len(resp_data['data']))
-            else:
-                resp_data["data"] = handler(params)
-                log.debug(f"[OB11] {action} -> {json.dumps(resp_data['data'], ensure_ascii=False)[:200]}")
+            resp_data["data"] = handler(params)
         except Exception as e:
-            if action == 'get_friend_list':
-                message = str(e) if isinstance(e, ValueError) else '无法读取 WeRC 好友目录。'
-                resp_data.update(status='failed', retcode=100, data=None, message=message)
-                log.warning('[OB11] get_friend_list 查询失败: %s', message)
-            else:
-                log.warning(f"[OB11] {action} 查询失败: {e}")
+            log.warning("[OB11] %s: %s", action, e)
+            resp_data.update(status='failed', retcode=100, data=None)
 
     # 先回响应（必须在处理消息前回，否则 AstrBot 超时）
     resp_sent = False

@@ -14,7 +14,7 @@ RCBridge 是一个 Windows 桌面桥接工具：通过 WeRC 接收微信消息�
 | 微信接入 | 推荐用 WeRC：接收原生入站消息，支持发送文本、图片、文件、视频和语音（取决于 WeRC 接受的格式和授权范围）。也可配置 Alpha 或 WeFlow 为接收源，或选择 Windows UIA 发送；这些是独立的接入路径，能力不完全相同。 |
 | 机器人接入 | OneBot v11 **反向 WebSocket**：RCBridge 主动连接下游应用提供的地址。通用模式不依赖 AstrBot；配置 AstrBot 后可使用其成员权限同步和重启功能。 |
 
-新版 WeRC 的「Bot 收发」令牌默认包含群名同步、好友列表和分类通讯录，无需分别勾选。「成员与权限」可查看名称和 OneBot ID，并按类别浏览通讯录。数据来自 WeRC 本地缓存，不代表微信服务器的实时全量名单。
+新版 WeRC 的「Bot 收发」令牌默认含群名同步、好友列表和分类通讯录。RCBridge 在后台刷新当前账号的名册；OneBot 群名和好友查询只读缓存。只读扩展 [`get_conversation_directory`](docs/使用指南.md#onebot-conversation-directory) 也提供公众号名称，不将公众号混入好友列表。数据来自 WeRC 本地通讯录，不代表微信服务器的实时全量名单。
 
 WeRC 发送模式下，OneBot `image` 段中的 GIF 会按内容识别并作为原生表情发送，需 WeRC 支持原生表情发送。JPG/PNG 仍作为普通图片发送。
 
@@ -46,7 +46,7 @@ RCBridge is a Windows desktop bridge. It receives WeChat messages through WeRC, 
 | WeChat | WeRC is recommended for native inbound messages and sending text, images, files, video, and audio, subject to WeRC permissions and accepted formats. Alpha and WeFlow are alternative receive sources, and Windows UI Automation is an alternative send method. These paths have different capabilities. |
 | Bots | OneBot v11 over **reverse WebSocket**: RCBridge connects to the endpoint exposed by the downstream app. AstrBot is optional and enables additional member-permission sync and restart controls when configured. |
 
-The newer WeRC Bot preset includes group-name sync, the friend list, and the categorized directory in one token. People shows names alongside OneBot IDs and lets you browse the directory by category. The directory reflects WeRC’s local cache, not live server relationships.
+The newer WeRC Bot preset includes group-name sync, the friend list, and the categorized directory in one token. RCBridge refreshes the account directory in the background. `get_group_list` and `get_friend_list` read cached data; the read-only [`get_conversation_directory`](docs/使用指南.md#onebot-conversation-directory) extension also exposes official accounts without adding them to the friend list. This reflects WeRC’s local directory, not live server relationships.
 
 When sending via WeRC, RCBridge detects GIF bytes in OneBot `image` segments and sends them as native emoticons on supported WeRC builds. JPG/PNG still go through the regular image route.
 

@@ -15,6 +15,7 @@ import os
 
 import config
 import state
+from werc_directory import current_account as _group_directory_account, display_name, display_value, roster
 
 log = logging.getLogger("ob11-bridge")
 
@@ -443,23 +444,11 @@ def write_friend_whitelist(uids):
     log.info(f"🔑 私聊白名单已写入 AstrBot：{old} -> {final}（重启 AstrBot 后生效）")
     return True, f"已保存 {len(final)} 条（原 {len(old)} 条）"
 
-GROUP_NAMES_FILE = os.path.join(DATA_DIR, 'werc_group_names.json')
-
-
-def _group_directory_account():
-    return config.config.get('werc_account_id', '') if config.MESSAGE_SOURCE == 'werc' else ''
-
-
-def _imported_group_names(account):
-    if not account:
-        return {}
-    saved = _read_json_file(GROUP_NAMES_FILE, {})
-    names = saved.get(account) if isinstance(saved, dict) else None
-    return names if isinstance(names, dict) else {}
-
-
 def _group_display_names():
-    return {**state.known_groups(), **_imported_group_names(_group_directory_account())}
+    if config.MESSAGE_SOURCE != 'werc':
+        return state.known_groups()
+    return {u: display_name(row) or u for u, row in roster.snapshot(_group_directory_account()).items()
+            if row['kind'] == 'group'}
 
 
 def import_werc_group_names(document):
@@ -487,34 +476,12 @@ def import_werc_group_names(document):
         if not isinstance(room, str) or not room.endswith('@chatroom'):
             continue
         for value in (record.get('remark'), record.get('nickname')):
-            if isinstance(value, str) and value.strip() and value.strip() != room:
-                groups[room] = value.strip()
+            if name := display_value(value, room):
+                groups[room] = name
                 break
     if not groups:
         raise ValueError('文件中没有带名称的微信群，请在导出时选择「群聊」。')
-    return save_werc_group_names({'account_id': account, 'data': groups})
-
-
-def save_werc_group_names(document):
-    account = _group_directory_account()
-    if not account or not isinstance(document, dict) or document.get('account_id') != account:
-        raise ValueError('群名数据与当前 WeRC 授权账号不一致。')
-    groups = document.get('data')
-    if not isinstance(groups, dict) or any(
-        not isinstance(room, str) or not room.endswith('@chatroom')
-        or not isinstance(name, str) or not name.strip() or name.strip() == room
-        for room, name in groups.items()
-    ):
-        raise ValueError('WeRC 返回了无效的群名数据。')
-    if not groups:
-        return 0  # An empty cache must not erase previously imported names.
-    saved = _read_json_file(GROUP_NAMES_FILE, {})
-    if not isinstance(saved, dict):
-        saved = {}
-    previous = saved.get(account)
-    saved[account] = {**(previous if isinstance(previous, dict) else {}), **groups}
-    _write_json_atomic(GROUP_NAMES_FILE, saved)
-    return len(groups)
+    return roster.import_group_names(account, {'account_id': account, 'data': groups})
 
 
 def read_overview() -> dict:

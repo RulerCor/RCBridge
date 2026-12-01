@@ -12,7 +12,7 @@ ROOT=Path(__file__).resolve().parent
 HERE=ROOT/'desktop'
 SDK_SHA='9d07275f53894ab4d5e2e0e996227193e7187dec276d9b624dccbce029216b46'
 DEPS='certifi charset_normalizer comtypes idna mouseinfo PIL pyautogui pygetwindow pymsgbox pyperclip pyrect pyscreeze pytweening requests uiautomation urllib3 websockets'.split()
-CORE='astrbot_ctl bridge_core config exit_reason main message_source ob_client ob_protocol people senders state uia_sender web_panel werc_adapter wx_msg_parser'.split()
+CORE='astrbot_ctl bridge_core config exit_reason main message_source ob_client ob_protocol people senders state uia_sender web_panel werc_adapter werc_directory wx_msg_parser'.split()
 
 def read_version():
     version = (ROOT/'bridge/VERSION').read_text('utf8').strip()

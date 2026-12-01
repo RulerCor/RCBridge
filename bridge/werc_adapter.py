@@ -276,6 +276,8 @@ class WeRC:
         return self.request('GET', path, params=q)
 
     def listen(self, bridge, state):
+        from werc_directory import roster
+
         # Cursor belongs to this bridge run: reconnect resumes; explicit fresh start tails only new events.
         if not hasattr(bridge, 'werc_cursor'):
             bridge.werc_cursor = self.page(-1, 1)['next_cursor']
@@ -303,7 +305,7 @@ class WeRC:
                     peer = self.native_peer(body)
                     self._remember_sessions((peer or self.native_peer(body, include_outgoing=True),))
                     if peer.endswith('@chatroom'):
-                        state.note_observed_groups((peer,))
+                        roster.note_groups(self.account, (peer,))
                     event = self.event(body, state.get_chat_name)
                     if event and not state.paused.is_set() and not bridge.ignore_reason(event): bridge.add_to_buffer(event)
                     bridge.werc_cursor = pos

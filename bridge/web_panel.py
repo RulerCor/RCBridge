@@ -245,11 +245,12 @@ class WebHandler(BaseHTTPRequestHandler):
                 if inst is not None:
                     threading.Thread(target=inst._prefetch_group_rosters,
                                      daemon=True).start()
+                from people import _group_display_names
                 self.send_json({
                     "ok": not err,
                     "new": n,
                     "total_chats": total,
-                    "groups": len(state.known_groups()),
+                    "groups": len(_group_display_names()),
                     "persons": len(state.all_persons()),
                     "error": err,
                 })

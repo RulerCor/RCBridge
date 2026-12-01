@@ -27,6 +27,7 @@ import wx_msg_parser
 from message_source import create_message_source, extract_media_url, extract_message_id
 from ob_protocol import push_event, make_message_event
 from werc_adapter import WeRCError
+from werc_directory import roster
 
 log = logging.getLogger("ob11-bridge")
 
@@ -89,7 +90,7 @@ def refresh_contact_names() -> tuple:
         error = ''
         if source.name == 'werc':
             try:
-                n += state.note_observed_groups(source.recent_groups())
+                n += roster.note_groups(source.account, source.recent_groups())
             except (ValueError, KeyError, requests.RequestException) as e:
                 error = str(e)
         try:

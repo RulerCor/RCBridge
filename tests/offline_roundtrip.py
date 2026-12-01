@@ -28,6 +28,7 @@ def run(bundle):
     originals.update({pos: row('friend', type_=3, position=pos) for pos in range(12, 17)})
     originals[17] = row('friend', position=17)
     originals[17]['payload']['message']['text'] = 'image batch marker'
+    originals[18] = row('gh_sample', position=18)
     group_response = {'account_id':'test-account', 'data':{'sample@chatroom':'Synced title','directory-only@chatroom':'Directory only'}}
     friend_response = {'account_id':'test-account','data_mode':'local_friend_directory','data':[
         {'username':'friend','nickname':'Test friend','remark':'Test remark'},
@@ -35,6 +36,8 @@ def run(bundle):
         {'username':'sample@chatroom','nickname':'Not a friend','remark':None},
     ]}
     categorized = {'account_id':'test-account','data_mode':'local_categorized_directory','data':[
+        {'username':'quiet-friend','nickname':'Quiet friend','remark':None,'category':'friend'},
+        {'username':'startup-only@chatroom','nickname':'Auto-discovered group','remark':None,'category':'group'},
         {'username':'friend','nickname':'Test friend','remark':'Test remark','category':'friend'},
         {'username':'sample@chatroom','nickname':'Sample group','remark':None,'category':'group'},
         {'username':'gh_sample','nickname':'Sample official','remark':None,'category':'subscription'},
@@ -59,7 +62,7 @@ def run(bundle):
                 assert later.wait(10)
                 emit(10, 11)
                 if receive_images.wait(12):
-                    emit(12, 12, 13, 13, 14, 15, 16, 17)
+                    emit(12, 12, 13, 13, 14, 15, 16, 17, 18)
                 # Keep the stream open until after the requests, so it never replays.
                 finished.wait(12)
                 return
@@ -180,6 +183,17 @@ def run(bundle):
             res = call('send_private_msg', {'user_id': _wxid_to_int('known-private'), 'message': [invalid]}, before_inbound=True)
             assert res['data']['error'] == {'phase': 'upload', 'code': 'unsupported_media',
                                            'http_status': 415, 'werc_code': 'UNSUPPORTED_EMOTICON'}, res
+            # No manual sync supplied this group. Wait for the startup worker,
+            # querying only via OneBot while the fake stream has sent no events.
+            until = time.monotonic() + 7
+            while True:
+                result_groups = call('get_group_list', before_inbound=True)['data']
+                if any(g['group_name'] == 'Auto-discovered group' for g in result_groups):
+                    break
+                assert time.monotonic() < until, result_groups
+                time.sleep(0.05)
+            gid = _wxid_to_int('startup-only@chatroom')
+            assert call('get_group_info', {'group_id':gid}, before_inbound=True)['data']['group_name'] == 'Auto-discovered group'
             allow_inbound.set()
             events = {}
             while len(events) < 2:
@@ -196,13 +210,11 @@ def run(bundle):
             by_name = {f['nickname']: f for f in response['data']}
             assert by_name['Test friend'] == {'user_id':private['user_id'],'nickname':'Test friend','remark':'Test remark'}
             assert by_name['Quiet friend']['remark'] == ''
-            friend_response['account_id'] = 'different-account'
-            response = call('get_friend_list')
-            assert response['status']=='failed' and response['data'] is None
+            assert all(f['user_id'] != _wxid_to_int('gh_sample') for f in response['data'])
             response = call('get_group_list')
             assert response['status']=='ok'
             assert next(g['group_name'] for g in response['data'] if g['group_id']==events['group']['group_id']) == 'Second group'
-            assert {'Synced title', 'Directory only'} <= {g['group_name'] for g in response['data']}
+            assert {'Sample group', 'Directory only'} <= {g['group_name'] for g in response['data']}
             later.set()
             while True:
                 merged = json.loads(ws.recv(timeout=7))
@@ -221,11 +233,19 @@ def run(bundle):
             res = call('send_private_msg', {'user_id':private['user_id'],'message':'offline reply'})
             assert res['status']=='async' and res['data']['receipts'][0]['task']=='test-ticket'
             receive_images.set()
-            while True:
+            marker = official = None
+            while marker is None or official is None:
                 event = json.loads(ws.recv(timeout=7))
-                if event.get('post_type') == 'message' and 'image batch marker' in event['raw_message']:
-                    break
-            assert [s for s in event['message'] if s['type'] == 'image'] == [
+                if event.get('post_type') != 'message':
+                    continue
+                if 'image batch marker' in event['raw_message']:
+                    marker = event
+                if event['user_id'] == _wxid_to_int('gh_sample'):
+                    official = event
+            assert official['message_type'] == 'private'
+            directory = call('get_conversation_directory')['data']
+            assert {'kind':'official','onebot_id':official['user_id'],'display_name':'Sample official'} in directory
+            assert [s for s in marker['message'] if s['type'] == 'image'] == [
                 {'type': 'image', 'data': {'file': 'base64://' + png_b64}}], event
             result.put(True)
         except Exception as e:result.put(e)
@@ -264,7 +284,6 @@ def run(bundle):
             directory_enabled = False
             fallback = json.load(opener.open(directory_req, timeout=5))
             assert fallback['friend_only'] and {row['nickname'] for row in fallback['contacts']} == {'Test friend','Quiet friend'}
-            directory_enabled = True
             assert [(g['session'], g['name']) for g in people['groups']] == [('sample@chatroom', 'sample@chatroom')]
             previous_id = people['groups'][0]['gid']
             def contact(username, nickname, remark=None, deleted=0):
@@ -287,14 +306,14 @@ def run(bundle):
             roster = json.load(opener.open(Request(base+'/api/people',headers=headers),timeout=3))['groups']
             assert {g['session']:g['name'] for g in roster} == {'sample@chatroom':'Real group title','other@chatroom':'Second group'}
             assert next(g['gid'] for g in roster if g['session']=='sample@chatroom') == previous_id
-            saved_names = json.loads((Path(tmp)/'data/werc_group_names.json').read_text('utf8'))
-            assert saved_names == {'test-account':{'sample@chatroom':'Real group title','other@chatroom':'Second group'}}
+            path = Path(tmp)/'data/werc_conversation_directory.json'
+            saved_names = json.loads(path.read_text('utf8'))['test-account']['groups']
+            assert saved_names == {'sample@chatroom':'Real group title','other@chatroom':'Second group'}
             sync = Request(base+'/api/group-names/sync', data=b'{}', headers=headers)
             assert json.load(opener.open(sync, timeout=5))['imported'] == 2
             roster = json.load(opener.open(Request(base+'/api/people', headers=headers), timeout=3))['groups']
             assert next((g['gid'], g['name']) for g in roster if g['session']=='sample@chatroom') == (previous_id, 'Synced title')
             assert {g['session'] for g in roster} == {'sample@chatroom', 'other@chatroom', 'directory-only@chatroom'}
-            path = Path(tmp)/'data/werc_group_names.json'
             before = path.read_bytes()
             group_response['data'] = {}
             assert json.load(opener.open(sync, timeout=5))['imported'] == 0
@@ -303,6 +322,7 @@ def run(bundle):
             except HTTPError as e: assert e.code == 400
             else: raise AssertionError('Synced another WeRC account')
             assert path.read_bytes() == before
+            directory_enabled = True
             assert not sent  # discovery before starting never forwards or sends an observation
             toggle = Request(base+'/api/session-toggle', data=b'{"session":"sample@chatroom","muted":true}', headers=headers, method='POST')
             assert json.load(opener.open(toggle, timeout=3))['muted']
@@ -326,7 +346,7 @@ def run(bundle):
                 assert f'HTTP {status}' in logs[0] and f'retryable={str(retryable).lower()}' in logs[0], logs
                 assert '未自动重试' in logs[0], logs
             assert 'do not log payload' not in dashboard
-            print('PASS: cold-start routing, GIF send, quote routing, WeRC 1.2.3 image errors and no retry')
+            print('PASS: automatic WeRC directory and official event ID, cold-start routing, GIF, quote and media errors')
         finally:
             receive_images.set()
             finished.set()

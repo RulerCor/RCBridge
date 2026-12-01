@@ -113,6 +113,7 @@ def make_handler(key, logon_startup):
                 return
             if self.path == '/api/contact-directory':
                 from werc_adapter import WeRCError
+                from werc_directory import directory_kind, named_row
                 try:
                     if config.MESSAGE_SOURCE != 'werc':
                         raise ValueError('分类通讯录需要 WeRC 接收源。')
@@ -122,9 +123,13 @@ def make_handler(key, logon_startup):
                     except WeRCError as e:
                         if e.status not in (401, 403, 404):
                             raise
-                        from ob_protocol import read_friend_directory
                         try:
-                            friends = read_friend_directory()
+                            friends = []
+                            for row in client.fetch_friends():
+                                username = row.get('username') if isinstance(row, dict) else None
+                                if isinstance(username, str) and username and username == username.strip() and directory_kind('friend', username) == 'friend':
+                                    f = named_row('friend', username, row.get('nickname'), row.get('remark'))
+                                    friends.append(dict(nickname=f['nickname'], remark=f['remark'], user_id=state._wxid_to_int(username)))
                         except ValueError:
                             raise ValueError('请更新 WeRC，并导入勾选了「允许读取分类通讯录」的令牌。') from None
                         self.send_json({'ok': True, 'contacts': [dict(row, category='friend', identifier=row['user_id']) for row in friends], 'friend_only': True});return
@@ -194,12 +199,10 @@ def make_handler(key, logon_startup):
                     candidate = WeRC.from_config(json.loads(self.rfile.read(count)))
                     ok, _, msg = candidate.check();self.send_json({'ok':ok,'message':msg});return
                 if self.path == '/api/group-names/sync':
-                    from people import save_werc_group_names
+                    from werc_directory import roster
                     if config.MESSAGE_SOURCE != 'werc':
                         raise ValueError('当前接收源不是 WeRC。')
-                    document = WeRC.from_config(config.config).fetch_group_names()
-                    with self.server.edit_lock:
-                        imported = save_werc_group_names(document)
+                    imported = roster.refresh(WeRC.from_config(config.config), manual=True)
                     self.send_json({'ok': True, 'imported': imported});return
                 if self.path == '/api/group-names/import':
                     from people import import_werc_group_names

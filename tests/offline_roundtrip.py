@@ -13,7 +13,7 @@ from test_werc import GIF_B64, GIF_BYTES, _wxid_to_int, quoted, row
 def run(bundle):
     key=uuid.uuid4().hex; result=queue.Queue(); connected=threading.Event(); sent=[]
     allow_inbound = threading.Event(); later = threading.Event(); finished = threading.Event()
-    receive_images = threading.Event(); image_calls = []
+    receive_images = threading.Event(); group_turns = threading.Event(); image_calls = []
     png_b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN0kAAAAASUVORK5CYII='
     image_errors = {
         12: (422, 'RECEIVED_MEDIA_INVALID', False),
@@ -29,6 +29,24 @@ def run(bundle):
     originals[17] = row('friend', position=17)
     originals[17]['payload']['message']['text'] = 'image batch marker'
     originals[18] = row('gh_sample', position=18)
+    originals.update({pos: row('other@chatroom', position=pos) for pos in range(19, 26)})
+    for pos in (19, 20):
+        originals[pos]['payload']['message']['text'] = 'wxid_sample:\n@Mon3tr\u2005same question'
+    originals[21]['payload']['message']['text'] = 'later context only'
+    originals[22]['payload']['route'].update(sender='me', receiver='other@chatroom')
+    originals[22]['payload']['message']['text'] = 'previous bot answer'
+
+    def native_reply(pos, reference, title):
+        target = originals[reference]['payload']['message']['native_message_id'] if reference else '999'
+        msg = originals[pos]['payload']['message']
+        msg.update(text='', message_type=49, metadata=(
+            f'<msg><appmsg><type>57</type><title>{title}</title><refermsg><type>1</type>'
+            f'<svrid>{target}</svrid><content>quoted context</content></refermsg></appmsg></msg>'
+        ))
+
+    native_reply(23, 22, 'follow up question')
+    native_reply(24, None, 'question with an unknown reference')
+    originals[25]['payload']['message']['text'] = '@Mon3tr\u2005/reset'
     group_response = {'account_id':'test-account', 'data':{'sample@chatroom':'Synced title','directory-only@chatroom':'Directory only'}}
     friend_response = {'account_id':'test-account','data_mode':'local_friend_directory','data':[
         {'username':'friend','nickname':'Test friend','remark':'Test remark'},
@@ -63,6 +81,8 @@ def run(bundle):
                 emit(10, 11)
                 if receive_images.wait(12):
                     emit(12, 12, 13, 13, 14, 15, 16, 17, 18)
+                if group_turns.wait(12):
+                    emit(19, 20, 21, 22, 23, 24, 25)
                 # Keep the stream open until after the requests, so it never replays.
                 finished.wait(12)
                 return
@@ -246,13 +266,49 @@ def run(bundle):
             directory = call('get_conversation_directory')['data']
             assert {'kind':'official','onebot_id':official['user_id'],'display_name':'Sample official'} in directory
             assert [s for s in marker['message'] if s['type'] == 'image'] == [
-                {'type': 'image', 'data': {'file': 'base64://' + png_b64}}], event
+                {'type': 'image', 'data': {'file': 'base64://' + png_b64}}], marker
+            group_turns.set()
+            group_events = []
+            while len(group_events) < 6:
+                event = json.loads(ws.recv(timeout=7))
+                if event.get('post_type') == 'message':
+                    group_events.append(event)
+            first, second, context, followup, unresolved, command = group_events
+            assert all(e['group_id'] == group['group_id'] and e['rcbridge_single_message'] for e in group_events)
+            assert len({e['message_id'] for e in group_events}) == len(group_events)
+            assert first['raw_message'] == second['raw_message'] == originals[19]['payload']['message']['text']
+            for e in (first, second):
+                assert e['message'] == [{'type':'at', 'data':{'qq':str(e['self_id'])}},
+                                        {'type':'text', 'data':{'text':'same question'}}]
+                looked_up = call('get_msg', {'message_id':e['message_id']})['data']
+                assert looked_up['message'] == e['message'] and looked_up['raw_message'] == e['raw_message']
+            assert context['message'] == [{'type':'text','data':{'text':'later context only'}}]
+            linked, main = followup['message']
+            assert linked['type'] == 'reply' and main['data']['text'] == 'follow up question'
+            reference = call('get_msg', {'message_id':linked['data']['id']})['data']
+            assert reference['sender']['user_id'] == followup['self_id'] and reference['raw_message'] == 'previous bot answer'
+            assert unresolved['message'] == [{'type':'text','data':{'text':'question with an unknown reference'}}]
+            assert unresolved['rcbridge_quote_preview'] == 'quoted context'
+            assert command['raw_message'] == '@Mon3tr\u2005/reset'
+            assert command['message'][-1]['data']['text'] == '未标识群成员在群未知中说：/reset'
+            for e, pos in [(first, 19), (second, 20)]:
+                send_result = call('send_group_msg', {'group_id':e['group_id'], 'message':quoted(e['message_id'], 'group reply')})
+                assert send_result['status'] == 'ok' and send_result['data']['receipts'][0]['kind'] == 'quote', send_result
+                assert sent[-1][1]['message']['position'] == pos
+                assert sent[-1][1]['message']['server_id'] == originals[pos]['payload']['message']['native_message_id']
+            # Type 49 has a real OneBot ID but WeRC cannot natively quote this source.
+            for mid in (followup['message_id'], 123456):
+                send_result = call('send_group_msg', {'group_id':group['group_id'], 'message':quoted(mid, 'unquoted group reply')})
+                assert send_result['status'] == 'async' and send_result['data']['quote'] == 'omitted', send_result
+                assert sent[-1][0] == '/api/v1/messages/send-text' and sent[-1][1]['text'] == 'unquoted group reply'
+            send_result = call('send_group_msg', {'group_id':group['group_id'], 'message':quoted(first['message_id'], 'uncertain')})
+            assert send_result['data']['error'] == {'phase': 'outbox', 'code': 'outbox_unknown'}, send_result
             result.put(True)
         except Exception as e:result.put(e)
         finally: finished.set()
     with ThreadingHTTPServer(('127.0.0.1',0),Fake) as w, serve(bot,'127.0.0.1',0) as ws, tempfile.TemporaryDirectory() as tmp:
         for server in (w,ws):threading.Thread(target=server.serve_forever,daemon=True).start()
-        cfg=json.loads((bundle/'app/bridge/config.example.json').read_text('utf8'));cfg.update(web_port=0,werc_account_id='test-account',werc_token='demo',werc_base_url=f'http://127.0.0.1:{w.server_port}/api/v1',message_source='werc',send_method='werc',buffer_seconds=0.1,onebot_token="mock-onebot",onebot_ws_url=f'ws://127.0.0.1:{ws.socket.getsockname()[1]}/ws',bot_nicknames=[],bot_wxid='',astrbot_config_file='');(Path(tmp)/'config.json').write_text(json.dumps(cfg),'utf8')
+        cfg=json.loads((bundle/'app/bridge/config.example.json').read_text('utf8'));cfg.update(web_port=0,werc_account_id='test-account',werc_token='demo',werc_base_url=f'http://127.0.0.1:{w.server_port}/api/v1',message_source='werc',send_method='werc',buffer_seconds=0.1,onebot_token="mock-onebot",onebot_ws_url=f'ws://127.0.0.1:{ws.socket.getsockname()[1]}/ws',bot_nicknames=['Mon3tr'],bot_wxid='',astrbot_config_file='');(Path(tmp)/'config.json').write_text(json.dumps(cfg),'utf8')
         proc=subprocess.Popen([str(bundle/'python/python.exe'),'-I','-B','-X','utf8',str(bundle/'app/desktop/desktop_service.py')],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=dict(os.environ,RCBRIDGE_SESSION=key,RCBRIDGE_HOME=tmp),text=True,encoding='utf8')
         try:
             line=proc.stdout.readline();assert line.startswith('RCBRIDGE_READY'),line
@@ -334,9 +390,9 @@ def run(bundle):
             if isinstance(out,Exception):raise out
             text, quote = '/api/v1/messages/send-text', '/api/v1/messages/send/quote'
             upload_gif, send_gif = '/api/v1/media/emoticons', '/api/v1/messages/send-emoticon'
-            expected = [text]*4 + ['/api/v1/media/images'] + [upload_gif, send_gif]*2 + [upload_gif] + [quote]*3 + [text]
+            expected = [text]*4 + ['/api/v1/media/images'] + [upload_gif, send_gif]*2 + [upload_gif] + [quote]*3 + [text] + [quote]*2 + [text]*2 + [quote]
             assert [path for path, _ in sent] == expected, sent
-            assert sent[-1][1]['username'] == 'friend' and sent[-1][1]['text'] == 'offline reply'
+            assert any(path == text and body.get('username') == 'friend' and body.get('text') == 'offline reply' for path, body in sent)
             assert image_calls == [('POST', i) for i in range(12, 17)] + [('GET', 16)], image_calls
             dashboard = json.load(opener.open(Request(base+'/status', headers=headers), timeout=5))['log']
             for status, code, retryable in image_errors.values():
@@ -346,9 +402,10 @@ def run(bundle):
                 assert f'HTTP {status}' in logs[0] and f'retryable={str(retryable).lower()}' in logs[0], logs
                 assert '未自动重试' in logs[0], logs
             assert 'do not log payload' not in dashboard
-            print('PASS: automatic WeRC directory and official event ID, cold-start routing, GIF, quote and media errors')
+            print('PASS: exact group-message boundaries and quote anchoring, directory, cold-start routing, GIF and media errors')
         finally:
             receive_images.set()
+            group_turns.set()
             finished.set()
             proc.stdin.close()
             try:

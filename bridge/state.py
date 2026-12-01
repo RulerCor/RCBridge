@@ -259,22 +259,43 @@ def next_message_id() -> int:
 
 
 def remember_message(mid: int, sender: str, content: str, contact: str,
-                     user_id=None, group_id=None, is_group: bool = False, werc_quote=None) -> None:
+                     user_id=None, group_id=None, is_group: bool = False, werc_quote=None,
+                     native_key=None, segments=None) -> None:
     """记录一条已推送消息，供后续 reply 段 / get_msg 回查。"""
     with _msg_lock:
         _msg_store[int(mid)] = {
             "sender": sender or "?",
-            "content": (content or "")[:120],
+            "content": (content or "") if segments is not None else (content or "")[:120],
             "contact": contact,
             "user_id": user_id,
             "group_id": group_id,
             "is_group": bool(is_group),
             "werc_quote": werc_quote,
+            "native_key": native_key,
+            "segments": segments,
             "ts": _time.time(),
         }
         if len(_msg_store) > _MSG_STORE_MAX:
             for k in sorted(_msg_store)[: len(_msg_store) - _MSG_STORE_MAX]:
                 _msg_store.pop(k, None)
+
+
+
+def find_werc_message(key):
+    if key:
+        with _msg_lock:
+            ids = [mid for mid, rec in _msg_store.items() if rec.get('native_key') == key]
+        if len(ids) == 1:
+            return ids[0]
+    return None
+
+
+def note_werc_outgoing(key, text):
+    if find_werc_message(key) is not None:
+        return
+    remember_message(next_message_id(), '机器人', text, '', user_id=_self_id_int,
+                     group_id=_wxid_to_int(key[1]), is_group=True, native_key=key,
+                     segments=[{'type': 'text', 'data': {'text': text}}])
 
 
 def get_message(mid) -> Optional[dict]:

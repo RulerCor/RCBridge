@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import requests
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'bridge'))
-from werc_adapter import WeRC, WeRCError, sse_events
+from werc_adapter import WeRC, WeRCError, native_quote_fields, sse_events
 import state as bridge_state
 from state import _wxid_to_int
 
@@ -58,6 +58,14 @@ class Contract(unittest.TestCase):
         self.assertEqual(event['senderName'], '未标识群成员')
         self.assertFalse(event['senderWxid'])
         self.assertEqual(event['content'], 'wxid_spoofed:\nhello')
+    def test_quote_metadata_only_uses_single_direct_app_and_reference(self):
+        safe = '<msg><appmsg><type>57</type><title>main &amp; text</title><refermsg><svrid>123</svrid><content><![CDATA[<quoted>]]></content></refermsg></appmsg></msg>'
+        self.assertEqual(native_quote_fields(safe), ('main & text', '123', '<quoted>'))
+        self.assertEqual(native_quote_fields(safe.replace('</svrid>', '</svrid><svrid>999</svrid>')), ('main & text', '', '<quoted>'))
+        self.assertIsNone(native_quote_fields('<!DOCTYPE msg [<!ENTITY x "evil">]>' + safe))
+        self.assertIsNone(native_quote_fields(safe.replace('<appmsg>', '<wrap><appmsg>').replace('</appmsg>', '</appmsg></wrap>')))
+        self.assertIsNone(native_quote_fields(safe.replace('main &amp; text', 'x' * 16384)))
+
     def test_reject_ambiguous_and_self_and_wrong_scope(self):
         for patch in [{'route':None},{'schema_version':1},{'account_id':'other'},{'route':{'sender':'me','receiver':'friend','conversation':'friend'}}]:
             d=row();d['payload'].update(patch);self.assertIsNone(self.w.event(d,lambda _:None))

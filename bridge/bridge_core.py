@@ -26,7 +26,7 @@ import config
 import wx_msg_parser
 from message_source import create_message_source, extract_media_url, extract_message_id
 from ob_protocol import push_event, make_message_event
-from werc_adapter import WeRCError
+from werc_adapter import WeRCError, native_group_body
 from werc_directory import roster
 
 log = logging.getLogger("ob11-bridge")
@@ -389,6 +389,65 @@ class WeFlowBridge:
         """
         return self.ignore_reason(data) is not None
 
+    def _forward_werc_group(self, data):
+        """One native group observation per OneBot event; no timer can change its anchor."""
+        if self.stop_requested.is_set() or state.paused.is_set() or not state.running:
+            return
+        peer = data['sessionId']
+        raw = data['content']
+        content = native_group_body(raw) if data.get('type') == 1 else raw
+        ref = data.get('_wercReference')
+        reply_id = state.find_werc_message(ref['key']) if ref is not None else None
+        nicknames = sorted({nick for nick in config.BOT_NICKNAMES if nick}, key=len, reverse=True)
+        at_bot = (re.search(r'(?<![\w@])@(?:' + '|'.join(map(re.escape, nicknames))
+                            + r')(?=$|[\s，。！？、,:：!?])', content) if nicknames else None)
+        if state.group_reply_mode == 'mention' and at_bot is None and ref is None:
+            self._log_skip(data, '群消息未 @ 机器人或携带引用（mention 模式）')
+            return
+        if content.lstrip().startswith('/') and at_bot is None:
+            self._log_skip(data, '群指令未 @ 机器人')
+            return
+        group_id = state._wxid_to_int(peer)
+        segments = []
+        if reply_id is not None:
+            segments.append({'type': 'reply', 'data': {'id': str(reply_id)}})
+        text = content
+        if at_bot is not None:
+            segments.append({'type': 'at', 'data': {'qq': str(state._self_id_int)}})
+            if not content[:at_bot.start()].strip():
+                text = content[at_bot.end():].lstrip()
+        if data.get('type') == 3:
+            image = self._fetch_image_base64(data)
+            if image:
+                segments.append({'type': 'image', 'data': {'file': f'base64://{image}'}})
+                text = ''
+        if text:
+            # Keep protected legacy control commands on Mon3trBot's admin-checked
+            # path instead of exposing a new bare command to AstrBot's router.
+            if re.fullmatch(r'/(?:reset|new|sid)(?:\s|$).*', text.lstrip(), re.S):
+                text = '未标识群成员在群未知中说：' + text
+            segments.append({'type': 'text', 'data': {'text': text}})
+        if self.stop_requested.is_set() or state.paused.is_set() or not state.running:
+            return
+        group_name = data.get('groupName') or peer
+        sender = '未标识群成员'
+        event = make_message_event('group', 0, segments, group_id=group_id, group_name=group_name, nickname=sender)
+        mid = state.next_message_id()
+        event.update(message_id=mid, raw_message=raw, rcbridge_single_message=True)
+        if ref is not None and reply_id is None and ref['preview']:
+            event['rcbridge_quote_preview'] = ref['preview']
+        # Keep exact body and semantic segments for get_msg, not base64 attachments.
+        saved_segments = [seg for seg in segments if seg['type'] != 'image']
+        if data.get('type') == 3 and not text:
+            saved_segments.append({'type': 'text', 'data': {'text': content}})
+        state.set_contact(group_id, group_name)
+        state.set_session_id(group_id, peer)
+        state.remember_message(mid, sender, raw, group_name, user_id=0, group_id=group_id,
+                               is_group=True, werc_quote=data.get('_wercQuote'),
+                               native_key=data.get('_wercNativeKey'), segments=saved_segments)
+        if not push_event(event):
+            log.warning('无法推送 WeRC 群消息：OneBot 未连接或发送失败')
+
     def add_to_buffer(self, data):
         """将消息加入缓冲区，等待合并后统一推送给 AstrBot。"""
         if state.paused.is_set() or not state.running:
@@ -405,6 +464,14 @@ class WeFlowBridge:
         # 机器人完全不掺和——用于"一个群里有多个机器人"的场景
         if state.is_session_muted(session_id_data):
             self._log_skip(data, "该会话已在面板关闭回复")
+            return
+
+        if data.get('_roomEnvelope'):
+            if data.get('type') == 3:
+                # A media download must not stall receipt of a later @ or reply.
+                threading.Thread(target=self._forward_werc_group, args=(data,), daemon=True).start()
+            else:
+                self._forward_werc_group(data)
             return
 
         # 群里有人 @ 机器人 → 按 (群, 发送者) 记录时刻（供图片「同一次请求」判断）

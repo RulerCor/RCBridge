@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from xml.etree import ElementTree
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -25,6 +26,50 @@ HTTP_ERRORS = {
     429: ('rate_limited', 'WeRC 忙或已达限额，未自动重试'),
     415: ('unsupported_media', 'WeRC 不支持该媒体类型或格式'),
 }
+
+
+
+def native_server_id(value):
+    if (isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,19}', value)
+            and int(value) < 2**64):
+        return value
+    return ''
+
+
+def native_group_body(raw):
+    if not isinstance(raw, str):
+        return raw
+    sender, separator, body = raw.partition(':\n')
+    if separator and WECHAT_ID.fullmatch(sender) and not sender.endswith('@chatroom'):
+        return body  # Normalize the native envelope for display, never use it as identity.
+    return raw
+
+
+def native_quote_fields(metadata):
+    """Only inspect the direct type-57 appmsg; preview never proves authorship."""
+    if (not isinstance(metadata, str) or len(metadata) > 16383
+            or re.search(r'<!\s*(?:DOCTYPE|ENTITY)\b', metadata, re.I)):
+        return None
+    try:
+        root = ElementTree.fromstring(metadata)
+    except (ElementTree.ParseError, ValueError):
+        return None
+
+    def only(parent, tag):
+        if parent is None:
+            return None
+        matches = parent.findall(tag)
+        return matches[0] if len(matches) == 1 else None
+
+    def text(parent, tag):
+        item = only(parent, tag)
+        return (item.text or '') if item is not None and len(item) == 0 else ''
+
+    app = root if root.tag == 'appmsg' else only(root, 'appmsg') if root.tag == 'msg' else None
+    if text(app, 'type').strip() != '57':
+        return None
+    ref = only(app, 'refermsg')
+    return text(app, 'title'), native_server_id(text(ref, 'svrid').strip()), text(ref, 'content')
 
 
 def sse_events(lines):
@@ -243,27 +288,43 @@ class WeRC:
             return None
         p = row['payload']
         room = peer.endswith('@chatroom'); msg = p['message']; kind = msg.get('message_type', 1)
-        card = row.get('card') or {}; text = msg.get('text', '')
-        if kind == 3: text = '[图片]'
-        elif kind == 49: text = card.get('text') or card.get('title') or ''
-        elif kind != 1: return None
-        if not text.strip(): return None
+        card = row.get('card') or {}
+        text = msg.get('text') or ''
+        reference = None
+        if kind == 3:
+            text = '[图片]'
+        elif kind == 49:
+            reference = native_quote_fields(native_group_body(msg.get('metadata'))) if room else None
+            if reference is not None:
+                text = reference[0] or text or card.get('text') or ''
+            else:
+                text = text or card.get('text') or card.get('title') or ''
+                if room and card.get('kind') == 'quote':
+                    reference = (text, '', card.get('quoted_text') or '')
+        elif kind != 1:
+            return None
+        if not isinstance(text, str) or not text.strip():
+            return None
         name = name_of(peer) or peer
-        # Schema 3 authenticates the envelope, not the group member: sender_id
-        # is the local login, and route.sender is the room for incoming groups.
+        # Schema 3 authenticates the envelope, not the group member.
         event = dict(content=text, sessionId=peer, sessionType='group' if room else 'private',
                      sourceName=name, groupName=name if room else '', senderName='未标识群成员' if room else name,
                      senderWxid='' if room else peer, talkerId='' if room else peer, rawid=p['id'], type=kind,
                      timestamp=int(time.time()), _roomEnvelope=room)
         if kind == 3: event['_alphaMediaUrl'] = 'werc-image:' + str(int(row['position']))
-        server_id, position = msg.get('native_message_id'), row.get('position')
-        if (kind == 1 and isinstance(server_id, str) and server_id.isascii()
-                and server_id.isdecimal() and not server_id.startswith('0')
-                and len(server_id) <= 20 and int(server_id) < 2**64
-                and type(position) is int and position > 0):
+        server_id, position = native_server_id(msg.get('native_message_id')), row.get('position')
+        if room:
+            if server_id:
+                event['_wercNativeKey'] = (self.account, peer, server_id)
+            if reference is not None:
+                _, referenced_id, preview = reference
+                event['_wercReference'] = {
+                    'key': (self.account, peer, referenced_id) if referenced_id else None,
+                    'preview': preview[:320] if isinstance(preview, str) else '',
+                }
+        if kind == 1 and server_id and type(position) is int and position > 0:
             event['_wercQuote'] = {'account_id': self.account, 'username': peer,
-                                   'position': position,
-                                   'server_id': server_id}
+                                   'position': position, 'server_id': server_id}
         return event
 
     def download_media(self, url):
@@ -306,8 +367,18 @@ class WeRC:
                     self._remember_sessions((peer or self.native_peer(body, include_outgoing=True),))
                     if peer.endswith('@chatroom'):
                         roster.note_groups(self.account, (peer,))
+                    elif not peer:
+                        # An authenticated outgoing envelope may be quoted by a
+                        # later incoming event. Cache it without echoing it to the bot.
+                        outgoing = self.native_peer(body, include_outgoing=True)
+                        if outgoing.endswith('@chatroom'):
+                            payload = body['payload']['message']
+                            server_id = native_server_id(payload.get('native_message_id'))
+                            if server_id and payload.get('message_type', 1) == 1:
+                                state.note_werc_outgoing((self.account, outgoing, server_id), payload.get('text', ''))
                     event = self.event(body, state.get_chat_name)
-                    if event and not state.paused.is_set() and not bridge.ignore_reason(event): bridge.add_to_buffer(event)
+                    if event and not state.paused.is_set() and (event.get('_roomEnvelope') or not bridge.ignore_reason(event)):
+                        bridge.add_to_buffer(event)
                     bridge.werc_cursor = pos
         finally:
             bridge._sse_session = None
@@ -354,13 +425,21 @@ class WeRC:
                 raise ValueError('当前 WeRC 账号的原生记录没有唯一可确认的微信会话映射，不按昵称猜测')
             phase, error_code = 'prepare', 'invalid_request'
             quote = None
+            quote_omitted = False
             if replies:
-                if len(replies) != 1:
-                    raise ValueError('一个发送请求只能引用一条原消息')
-                original = state.get_message(replies[0]) or {}
-                quote = original.get('werc_quote')
-                if not quote or quote['account_id'] != self.account or quote['username'] != peer:
-                    raise ValueError('没有当前账号和会话中可核验的原消息（只支持近期普通文字）')
+                if len(replies) == 1:
+                    original = state.get_message(replies[0]) or {}
+                    quote = original.get('werc_quote')
+                    if not quote or quote.get('account_id') != self.account or quote.get('username') != peer:
+                        quote = None
+                    if group and quote and (not native_server_id(quote.get('server_id'))
+                            or type(quote.get('position')) is not int or quote['position'] <= 0
+                            or original.get('native_key') != (self.account, peer, quote['server_id'])):
+                        quote = None
+                if quote is None:
+                    if not group:
+                        raise ValueError('没有当前账号和会话中唯一可核验的原消息（只支持近期普通文字）')
+                    quote_omitted = True
             jobs = []; text = ''
             for seg in chain:
                 kind, d = seg['type'], seg['data']
@@ -375,6 +454,12 @@ class WeRC:
                 else: raise ValueError(f'不支持的 OneBot 段：{kind}')
             if text.strip(): jobs.append(('text', text.strip()))
             if not jobs: raise ValueError('没有可发送内容')
+            if group and quote and jobs[0][0] != 'text':
+                quote = None
+                quote_omitted = True
+            if quote_omitted:
+                outcome = '普通发送'
+                log.info('WeRC 群回复：发送前无法确认或附带原生引用，已移除引用段；不猜其他消息')
             if quote:
                 # WeRC supports a text quote bubble, not a quoted attachment.
                 # Send it first so a rejected/unknown quote cannot send media or plain text.
@@ -414,7 +499,10 @@ class WeRC:
                         outcome = '原生引用未发送'
                     raise ValueError(f'发件箱状态 {status}，请在 WeRC 核对；未自动重发')
             done = all(r['state'] in ('server_accepted','recipient_confirmed') for r in receipts)
-            return {'status':'ok' if done else 'async','retcode':0 if done else 1,'data':{'receipts':receipts}}
+            data = {'receipts': receipts}
+            if quote_omitted:
+                data['quote'] = 'omitted'
+            return {'status':'ok' if done else 'async','retcode':0 if done else 1,'data':data}
         except (ValueError, KeyError, TypeError, OSError, requests.RequestException) as e:
             error = {'phase': phase, 'code': error_code}
             if isinstance(e, WeRCError):

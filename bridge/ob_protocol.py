@@ -168,7 +168,9 @@ def _api_get_msg(params: dict) -> dict:
         "self_id": state._self_id_int,
         "time": int(rec.get("ts") or time.time()),
         "raw_message": rec.get("content") or "",
-        "message": [{"type": "text", "data": {"text": rec.get("content") or ""}}],
+        "message": rec["segments"] if rec.get("segments") is not None else [
+            {"type": "text", "data": {"text": rec.get("content") or ""}}
+        ],
         "font": 0,
         "sender": {"user_id": uid, "nickname": rec.get("sender") or ""},
     }

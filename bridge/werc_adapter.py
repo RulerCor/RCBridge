@@ -45,6 +45,14 @@ def native_server_id(value):
     return ''
 
 
+def werc_sender_id(event):
+    """Map normalized WeRC authors the same way for live events and message lookup."""
+    if event['_wercOutgoing']:
+        return state._self_id_int
+    uid = _wxid_to_int(event['senderWxid'])
+    return uid if uid != state._self_id_int else 0
+
+
 def native_group_body(raw):
     if not isinstance(raw, str):
         return raw
@@ -343,11 +351,19 @@ class WeRC:
         name = name_of(peer) or peer
         me = p['sender_id']
         outgoing = p['route']['sender'] == me
-        # Schema 3 authenticates the envelope, not the group member.
+        sender_id, sender_name = (me, '机器人') if outgoing else (peer, name)
+        if room and not outgoing:
+            # Only the public author projection identifies the author, not the envelope.
+            author = row.get('author')
+            member = (author.get('id') if isinstance(author, dict)
+                      and author.get('source') == 'wechat_message_database' else None)
+            if isinstance(member, str) and WECHAT_ID.fullmatch(member) and '@' not in member and member != me:
+                sender_id, sender_name = member, name_of(member) or member
+            else:
+                sender_id, sender_name = '', '未标识群成员'
         event = dict(content=text, sessionId=peer, sessionType='group' if room else 'private',
                      sourceName=name, groupName=name if room else '',
-                     senderName='机器人' if outgoing else '未标识群成员' if room else name,
-                     senderWxid=me if outgoing else '' if room else peer,
+                     senderName=sender_name, senderWxid=sender_id,
                      talkerId='' if room else peer, rawid=p['id'], type=kind,
                      timestamp=int(time.time()), _roomEnvelope=room, _wercAccount=self.account,
                      _wercOutgoing=outgoing)
@@ -417,10 +433,7 @@ class WeRC:
             return None
         peer, text = event['sessionId'], event['content']
         group = event['_roomEnvelope']
-        # A quoted displayname/chatusr is never evidence that a member is the bot.
-        uid = state._self_id_int if event['_wercOutgoing'] else 0 if group else _wxid_to_int(peer)
-        if not event['_wercOutgoing'] and uid == state._self_id_int:
-            uid = 0
+        uid = werc_sender_id(event)
         if group and event['type'] == 1:
             text = native_group_body(text)
         return dict(sender=event['senderName'], content=text, user_id=uid,

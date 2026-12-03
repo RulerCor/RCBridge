@@ -28,16 +28,18 @@ class DesktopCloseSmoke {
         File.WriteAllText(Path.Combine(args[0], "config.json"),
             @"{""web_port"":0,""weflow_base_url"":"""",""access_token"":"""",""bot_nicknames"":[],""message_source"":""werc"",""send_method"":""werc""}");
         Environment.SetEnvironmentVariable("RCBRIDGE_HOME", Path.GetFullPath(args[0]));
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        var type = Assembly.LoadFrom(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RCBridge.exe")).GetType("Workstation");
-        var host = (Form)Activator.CreateInstance(type, true);
-        var view = Field<WebView2>(host, "view");
-        var tray = Field<NotifyIcon>(host, "tray");
+        var exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RCBridge.exe");
+        var type = Assembly.LoadFrom(exe).GetType("Workstation");
         Process worker = null;
         Exception error = null;
         bool finished = false;
-        host.Shown += async (sender, e) => {
+        EventHandler onIdle = null;
+        onIdle = async (sender, e) => {
+            if (Application.OpenForms.Count == 0) return;
+            Application.Idle -= onIdle;
+            var host = Application.OpenForms[0];
+            var view = Field<WebView2>(host, "view");
+            var tray = Field<NotifyIcon>(host, "tray");
             try {
                 await WaitFor(async () => view.CoreWebView2 != null &&
                     await view.ExecuteScriptAsync("typeof switchTab === 'function'") == "true");
@@ -56,6 +58,19 @@ class DesktopCloseSmoke {
                 host.Close();
                 tray.ContextMenuStrip.Items[0].PerformClick();
                 Check(host.Visible && !tray.Visible, "Tray menu must restore the window");
+                host.Close();
+                using (var duplicate = Process.Start(new ProcessStartInfo(exe,
+                           "--profile " + (char)34 + Path.GetFullPath(args[0]) + (char)34) { UseShellExecute = false })) {
+                    try {
+                        await WaitFor(() => Task.FromResult(duplicate.HasExited && host.Visible));
+                        Check(duplicate.ExitCode == 0 && !tray.Visible && !worker.HasExited,
+                              "Reopening the same profile must restore the original worker and window");
+                        Check(await view.ExecuteScriptAsync("typeof switchTab === 'function'") == "true",
+                              "Reopened RCBridge must still show its own control panel");
+                    } finally {
+                        if (!duplicate.HasExited) duplicate.CloseMainWindow();
+                    }
+                }
                 await view.ExecuteScriptAsync(@"{
                     const select = document.getElementById('window_close_behavior');
                     select.value = 'exit';
@@ -71,10 +86,11 @@ class DesktopCloseSmoke {
                 Application.Exit();
             }
         };
-        Application.Run(host);
+        Application.Idle += onIdle;
+        type.GetMethod("Main", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { new string[0] });
         Check(error == null, error == null ? "" : error.ToString());
         Check(finished && worker.WaitForExit(12000), "Exiting must stop the desktop service");
-        Console.WriteLine("PASS: default tray, single-click and menu restore, right click stays in tray, save via settings UI, immediate direct exit");
+        Console.WriteLine("PASS: default tray, single-click and menu restore, right click stays in tray, repeat-launch restores the original panel, settings save and direct exit");
         return 0;
     }
 }

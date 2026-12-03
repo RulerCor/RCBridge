@@ -1,9 +1,11 @@
 """Isolated RCBridge desktop control service. Started/owned by the Windows shell."""
+import errno
 import hashlib
 import hmac
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -227,12 +229,33 @@ def make_handler(key, logon_startup):
     return Panel
 
 
+class DesktopControlServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    allow_reuse_port = False
+
+    def server_bind(self):
+        # Windows SO_REUSEADDR permits another listener with a different session key.
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def run():
     home=Path(os.environ.get('RCBRIDGE_HOME') or Path(os.environ['LOCALAPPDATA'])/'RCBridge').resolve()
     key=os.environ.pop('RCBRIDGE_SESSION');initialize(home)
     import config, state, exit_reason, main
     logon_startup = LogonStartup(home, HERE.parent.parent / 'RCBridge.exe')
-    server=ThreadingHTTPServer(('127.0.0.1', int(config.WEB_PORT)),make_handler(key, logon_startup));server.edit_lock=threading.Lock()
+    handler = make_handler(key, logon_startup)
+    port = int(config.WEB_PORT)
+    try:
+        server = DesktopControlServer(('127.0.0.1', port), handler)
+    except OSError as exc:
+        # A different profile (or a just-closed listener) can occupy the preferred port.
+        # The shell already reads the actual port from RCBridge's startup handshake.
+        if not port or exc.errno not in (errno.WSAEADDRINUSE, errno.WSAEACCES):
+            raise
+        server = DesktopControlServer(('127.0.0.1', 0), handler)
+        logging.getLogger('ob11-bridge').info('本机控制端口 %s 不可用，本次使用 %s', port, server.server_port)
+    server.edit_lock=threading.Lock()
     state._self_id_int=state._wxid_to_int(config.BOT_WXID or 'wechat_bot')
     exit_reason.install();exit_reason.set_phase('桌面控制台')
     def watch_owner():

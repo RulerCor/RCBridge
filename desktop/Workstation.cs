@@ -3,6 +3,8 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Collections.Generic;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Threading.Tasks;
 using Microsoft.Web.WebView2.Core;
@@ -14,10 +16,15 @@ class Workstation : Form {
     readonly WebView2 view = new WebView2();
     readonly string root = AppDomain.CurrentDomain.BaseDirectory;
     readonly string key = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+    readonly string profile;
     readonly NotifyIcon tray;
     readonly ContextMenuStrip trayMenu;
     Process service; string origin; bool closing, exitRequested;
     public Workstation() {
+        var home = Environment.GetEnvironmentVariable("RCBRIDGE_HOME");
+        profile = string.IsNullOrEmpty(home)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RCBridge")
+            : Path.GetFullPath(home);
         Text="RCBridge"; Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);Width=1180;Height=820;MinimumSize=new Size(740,550);
         StartPosition=FormStartPosition.CenterScreen;view.Dock=DockStyle.Fill;Controls.Add(view);Shown+=async(s,e)=>await Open();
         trayMenu = new ContextMenuStrip();
@@ -28,15 +35,10 @@ class Workstation : Form {
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e) {
-        if (e.CloseReason == CloseReason.UserClosing && !exitRequested) {
-            var choice = PromptClose();
-            if (choice != DialogResult.Yes) {
-                e.Cancel = true;
-                if (choice == DialogResult.No) {
-                    tray.Visible = true;
-                    Hide();
-                }
-            }
+        if (e.CloseReason == CloseReason.UserClosing && !exitRequested && !ExitOnClose()) {
+            e.Cancel = true;
+            tray.Visible = true;
+            Hide();
         }
         base.OnFormClosing(e);
         if (!e.Cancel) closing = true;
@@ -50,29 +52,21 @@ class Workstation : Form {
         base.OnFormClosed(e);
     }
 
-    DialogResult PromptClose() {
-        using (var dialog = new Form {
-            Text = "关闭 RCBridge", Icon = Icon, FormBorderStyle = FormBorderStyle.FixedDialog,
-            ShowInTaskbar = false, MinimizeBox = false, MaximizeBox = false,
-            StartPosition = FormStartPosition.CenterParent, AutoScaleMode = AutoScaleMode.Dpi,
-            ClientSize = new Size(416, 126),
-        }) {
-            var hint = new Label {
-                Text = "收进托盘后，桥接继续运行；退出程序会停止桥接。",
-                TextAlign = ContentAlignment.MiddleLeft,
-                Location = new Point(16, 14), Size = new Size(384, 52),
-            };
-            var minimize = new Button { Text = "最小化到托盘", DialogResult = DialogResult.No,
-                Bounds = new Rectangle(98, 82, 112, 28), TabIndex = 1 };
-            var exit = new Button { Text = "退出程序", DialogResult = DialogResult.Yes,
-                Bounds = new Rectangle(218, 82, 92, 28), TabIndex = 2 };
-            var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel,
-                Bounds = new Rectangle(318, 82, 82, 28), TabIndex = 0 };
-            dialog.Controls.AddRange(new Control[] { hint, minimize, exit, cancel });
-            dialog.CancelButton = cancel;
-            dialog.ActiveControl = cancel;
-            return dialog.ShowDialog(this);
-        }
+    bool ExitOnClose() {
+        // Read the saved preference on each close so changes need no restart.
+        try {
+            using (var file = new FileStream(Path.Combine(profile, "config.json"), FileMode.Open,
+                       FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(file)) {
+                var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+                object value;
+                return config != null && config.TryGetValue("window_close_behavior", out value) && object.Equals(value, "exit");
+            }
+        } catch (IOException) { }
+          catch (UnauthorizedAccessException) { }
+          catch (ArgumentException) { }
+          catch (InvalidOperationException) { }
+        return false; // Keep the bridge running if there is no readable preference.
     }
 
     void RestoreWindow() {
@@ -100,6 +94,7 @@ class Workstation : Form {
             info.UseShellExecute=false; info.CreateNoWindow=true; info.RedirectStandardOutput=true;info.RedirectStandardError=true;info.RedirectStandardInput=true;
             info.WorkingDirectory=root;
             info.EnvironmentVariables["RCBRIDGE_SESSION"]=key;
+            info.EnvironmentVariables["RCBRIDGE_HOME"]=profile;
             var worker=new Process {StartInfo=info};
             worker.Start();
             service=worker;
@@ -108,8 +103,7 @@ class Workstation : Form {
             do {line=await service.StandardOutput.ReadLineAsync();if(line==null)throw new Exception("控制服务未就绪。请检查端口占用、本机配置及运行目录。 ");}while(!line.StartsWith("RCBRIDGE_READY "));
             if (closing) return;
             var port=int.Parse(line.Substring(15));origin="http://127.0.0.1:"+port;
-            var data=Environment.GetEnvironmentVariable("RCBRIDGE_HOME")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"RCBridge");
-            var environment = await CoreWebView2Environment.CreateAsync(null,Path.Combine(data,"WebView2"));
+            var environment = await CoreWebView2Environment.CreateAsync(null,Path.Combine(profile,"WebView2"));
             if (closing) return;
             await view.EnsureCoreWebView2Async(environment);
             if (closing) return;

@@ -1,7 +1,7 @@
 <div class="tab-page" id="page-settings">
   <div class="header"><h1><span class="en">Settings</span><span class="cn">设置</span></h1></div>
   <section class="card" aria-labelledby="startupTitle">
-    <h2 id="startupTitle">启动</h2>
+    <h2 id="startupTitle">启动与关闭</h2>
     <div class="startup-row">
       <div><label for="launch_at_logon">Windows 登录后启动 RCBridge</label>
         <p id="logonHelp">仅对当前 Windows 用户生效，使用这套本机资料。</p></div>
@@ -12,7 +12,15 @@
         <p id="autoBridgeHelp">手动或随 Windows 打开 RCBridge 时均适用；下次启动生效。</p></div>
       <input id="auto_start_bridge" type="checkbox" role="switch" aria-describedby="autoBridgeHelp" disabled>
     </div>
-    <p class="startup-feedback" id="startupFeedback" role="status">读取启动设置…</p>
+    <div class="startup-row">
+      <div><label for="window_close_behavior">点击右上角 × 时</label>
+        <p id="closeBehaviorHelp">最小化到托盘会继续桥接；退出程序会停止桥接。</p></div>
+      <select id="window_close_behavior" aria-describedby="closeBehaviorHelp" disabled>
+        <option value="tray">最小化到托盘</option>
+        <option value="exit">退出程序</option>
+      </select>
+    </div>
+    <p class="startup-feedback" id="startupFeedback" role="status">读取启动与关闭设置…</p>
   </section>
   <div class="card">
     <h2>连接</h2>

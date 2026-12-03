@@ -47,6 +47,16 @@ def run(bundle):
     native_reply(23, 22, 'follow up question')
     native_reply(24, None, 'question with an unknown reference')
     originals[25]['payload']['message']['text'] = '@Mon3tr\u2005/reset'
+    share_url = 'https://example.test/article/@Mon3tr?a=1&b=%2F#section'
+    app_url = 'https://example.test/play?v=1&lang=zh'
+    share_cards = [
+        (26, 'other@chatroom', {'kind': 'link', 'title': '网页分享', 'url': share_url}),
+        (27, 'friend', {'kind': 'app_share', 'title': '邀请阅读 <说明>', 'url': app_url}),
+        (28, 'gh_sample', {'kind': 'app_share', 'title': '[图片]', 'url': None}),
+    ]
+    for pos, peer, card in share_cards:
+        originals[pos] = row(peer, type_=49, position=pos)
+        originals[pos]['card'] = dict(card, thumbnail_url='https://example.test/thumb.png')
     group_response = {'account_id':'test-account', 'data':{'sample@chatroom':'Synced title','directory-only@chatroom':'Directory only'}}
     friend_response = {'account_id':'test-account','data_mode':'local_friend_directory','data':[
         {'username':'friend','nickname':'Test friend','remark':'Test remark'},
@@ -82,7 +92,7 @@ def run(bundle):
                 if receive_images.wait(12):
                     emit(12, 12, 13, 13, 14, 15, 16, 17, 18)
                 if group_turns.wait(12):
-                    emit(19, 20, 21, 22, 23, 24, 25)
+                    emit(19, 20, 21, 22, 23, 24, 25, 26, 27, 28)
                 # Keep the stream open until after the requests, so it never replays.
                 finished.wait(12)
                 return
@@ -269,11 +279,20 @@ def run(bundle):
                 {'type': 'image', 'data': {'file': 'base64://' + png_b64}}], marker
             group_turns.set()
             group_events = []
-            while len(group_events) < 6:
+            private_shares = {}
+            while len(group_events) < 7 or len(private_shares) < 2:
                 event = json.loads(ws.recv(timeout=7))
                 if event.get('post_type') == 'message':
-                    group_events.append(event)
-            first, second, context, followup, unresolved, command = group_events
+                    if event['message_type'] == 'group':
+                        group_events.append(event)
+                    else:
+                        private_shares[event['user_id']] = event['message']
+            first, second, context, followup, unresolved, command, share = group_events
+            assert share['message'] == [{'type':'text','data':{'text':f'网页分享\n{share_url}'}}], share
+            assert private_shares == {
+                _wxid_to_int('friend'): [{'type':'text','data':{'text':f'邀请阅读 <说明>\n{app_url}'}}],
+                _wxid_to_int('gh_sample'): [{'type':'text','data':{'text':'[图片]'}}],
+            }, private_shares
             assert all(e['group_id'] == group['group_id'] and e['rcbridge_single_message'] for e in group_events)
             assert len({e['message_id'] for e in group_events}) == len(group_events)
             assert first['raw_message'] == second['raw_message'] == originals[19]['payload']['message']['text']
@@ -402,7 +421,7 @@ def run(bundle):
                 assert f'HTTP {status}' in logs[0] and f'retryable={str(retryable).lower()}' in logs[0], logs
                 assert '未自动重试' in logs[0], logs
             assert 'do not log payload' not in dashboard
-            print('PASS: exact group-message boundaries and quote anchoring, directory, cold-start routing, GIF and media errors')
+            print('PASS: exact group-message boundaries and quote anchoring, directory, cold-start routing, share cards, GIF and media errors')
         finally:
             receive_images.set()
             group_turns.set()

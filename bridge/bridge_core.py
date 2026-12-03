@@ -14,6 +14,7 @@ import logging
 import os
 import queue
 import re
+import sqlite3
 import threading
 import time
 from collections import defaultdict
@@ -346,11 +347,11 @@ class WeFlowBridge:
         """返回该消息被忽略的原因；不该忽略则返回 None。"""
         content = data.get("content", "")
         msg_type = data.get("type", 0) or data.get("msgType", 0)
-        if data.get("sourceName", "") in config.BOT_NICKNAMES:
+        if "_wercReference" not in data and data.get("sourceName", "") in config.BOT_NICKNAMES:
             return "机器人自己发的"
         # 微信 4.x 有时会给 wxid 带上 _xxxx 后缀（WeFlow 的 talkerId 不带），
         # 两边都可能是"主干"或"带后缀"，用前缀互比避免漏掉自己发的消息。
-        if config.BOT_WXID and data.get("talkerId", ""):
+        if "_wercReference" not in data and config.BOT_WXID and data.get("talkerId", ""):
             _bot = config.BOT_WXID
             _talker = str(data.get("talkerId", ""))
             if _talker == _bot or _bot.startswith(_talker) or _talker.startswith(_bot):
@@ -391,26 +392,31 @@ class WeFlowBridge:
         """
         return self.ignore_reason(data) is not None
 
-    def _forward_werc_group(self, data):
-        """One native group observation per OneBot event; no timer can change its anchor."""
+    def _forward_werc_single(self, data):
+        """Group observations and private replies stay independent of text batching."""
         if self.stop_requested.is_set() or state.paused.is_set() or not state.running:
             return
         peer = data['sessionId']
         raw = data['content']
-        content = native_group_body(raw) if data.get('type') == 1 else raw
+        is_group = data['_roomEnvelope']
+        content = native_group_body(raw) if is_group and data['type'] == 1 else raw
         ref = data.get('_wercReference')
-        reply_id = state.find_werc_message(ref['key']) if ref is not None else None
         nicknames = sorted({nick for nick in config.BOT_NICKNAMES if nick}, key=len, reverse=True)
         mention_text = data.get('_wercShareTitle', content)  # URL paths are not mentions.
         at_bot = (re.search(r'(?<![\w@])@(?:' + '|'.join(map(re.escape, nicknames))
-                            + r')(?=$|[\s，。！？、,:：!?])', mention_text) if nicknames else None)
-        if state.group_reply_mode == 'mention' and at_bot is None and ref is None:
+                            + r')(?=$|[\s，。！？、,:：!?])', mention_text) if is_group and nicknames else None)
+        if is_group and state.group_reply_mode == 'mention' and at_bot is None and ref is None:
             self._log_skip(data, '群消息未 @ 机器人或携带引用（mention 模式）')
             return
-        if content.lstrip().startswith('/') and at_bot is None:
+        if is_group and content.lstrip().startswith('/') and at_bot is None:
             self._log_skip(data, '群指令未 @ 机器人')
             return
-        group_id = state._wxid_to_int(peer)
+        peer_id = state._wxid_to_int(peer)
+        group_id = peer_id if is_group else 0
+        user_id = 0 if is_group else peer_id
+        reply_id = None
+        if ref is not None and config.MESSAGE_SOURCE == 'werc':
+            reply_id = create_message_source().resolve_inbound_reference(data)
         segments = []
         if reply_id is not None:
             segments.append({'type': 'reply', 'data': {'id': str(reply_id)}})
@@ -427,29 +433,41 @@ class WeFlowBridge:
         if text:
             # Keep protected legacy control commands on Mon3trBot's admin-checked
             # path instead of exposing a new bare command to AstrBot's router.
-            if re.fullmatch(r'/(?:reset|new|sid)(?:\s|$).*', text.lstrip(), re.S):
+            if is_group and re.fullmatch(r'/(?:reset|new|sid)(?:\s|$).*', text.lstrip(), re.S):
                 text = '未标识群成员在群未知中说：' + text
             segments.append({'type': 'text', 'data': {'text': text}})
         if self.stop_requested.is_set() or state.paused.is_set() or not state.running:
             return
-        group_name = data.get('groupName') or peer
-        sender = '未标识群成员'
-        event = make_message_event('group', 0, segments, group_id=group_id, group_name=group_name, nickname=sender)
-        mid = state.next_message_id()
-        event.update(message_id=mid, raw_message=raw, rcbridge_single_message=True)
-        if ref is not None and reply_id is None and ref['preview']:
-            event['rcbridge_quote_preview'] = ref['preview']
-        # Keep exact body and semantic segments for get_msg, not base64 attachments.
+        group_name = data.get('groupName') or peer if is_group else ''
+        sender = data['senderName']
+        event = make_message_event(data['sessionType'], user_id, segments,
+                                   group_id=group_id, group_name=group_name, nickname=sender)
+        key, position = data.get('_wercNativeKey'), data.get('_wercPosition')
+        try:
+            mid = state.werc_message_id(key, position) if key else state.next_message_id()
+        except sqlite3.Error as e:
+            log.warning('WeRC 消息定位索引不可写（%s）', type(e).__name__)
+            mid = state.next_message_id()
+        event.update(message_id=mid, raw_message=raw, rcbridge_single_message=True, time=data['timestamp'])
+        preview = ref['preview'] if ref is not None and reply_id is None else None
+        if preview:
+            event['rcbridge_quote_preview'] = preview
+        # Keep a locator rather than large base64 attachments in the message cache.
         saved_segments = [seg for seg in segments if seg['type'] != 'image']
-        if data.get('type') == 3 and not text:
+        native_media = (3, position) if data['type'] == 3 and key else None
+        if data['type'] == 3 and not text:
             saved_segments.append({'type': 'text', 'data': {'text': content}})
-        state.set_contact(group_id, group_name)
-        state.set_session_id(group_id, peer)
-        state.remember_message(mid, sender, raw, group_name, user_id=0, group_id=group_id,
-                               is_group=True, werc_quote=data.get('_wercQuote'),
-                               native_key=data.get('_wercNativeKey'), segments=saved_segments)
+        contact = group_name if is_group else sender
+        if not is_group:
+            state.remember_person(peer, sender)
+        state.set_contact(peer_id, contact)
+        state.set_session_id(peer_id, peer)
+        state.remember_message(mid, sender, raw, contact, user_id=user_id, group_id=group_id,
+                               is_group=is_group, werc_quote=data.get('_wercQuote'),
+                               native_key=key, segments=saved_segments, native_media=native_media,
+                               ts=data['timestamp'], quote_preview=preview)
         if not push_event(event):
-            log.warning('无法推送 WeRC 群消息：OneBot 未连接或发送失败')
+            log.warning('无法推送 WeRC 消息：OneBot 未连接或发送失败')
 
     def add_to_buffer(self, data):
         """将消息加入缓冲区，等待合并后统一推送给 AstrBot。"""
@@ -469,12 +487,12 @@ class WeFlowBridge:
             self._log_skip(data, "该会话已在面板关闭回复")
             return
 
-        if data.get('_roomEnvelope'):
+        if data.get('_roomEnvelope') or '_wercReference' in data:
             if data.get('type') == 3:
                 # A media download must not stall receipt of a later @ or reply.
-                threading.Thread(target=self._forward_werc_group, args=(data,), daemon=True).start()
+                threading.Thread(target=self._forward_werc_single, args=(data,), daemon=True).start()
             else:
-                self._forward_werc_group(data)
+                self._forward_werc_single(data)
             return
 
         # 群里有人 @ 机器人 → 按 (群, 发送者) 记录时刻（供图片「同一次请求」判断）

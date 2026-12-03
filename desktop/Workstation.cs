@@ -31,7 +31,7 @@ class Workstation : Form {
         trayMenu.Items.Add("显示主窗口", null, (s, e) => RestoreWindow());
         trayMenu.Items.Add("退出程序", null, (s, e) => ExitProgram());
         tray = new NotifyIcon { Icon = Icon, Text = "RCBridge", ContextMenuStrip = trayMenu };
-        tray.MouseDoubleClick += (s, e) => { if (e.Button == MouseButtons.Left) RestoreWindow(); };
+        tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left && tray.Visible) RestoreWindow(); };
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e) {

@@ -60,7 +60,7 @@ def build(out):
             f'[assembly: System.Reflection.AssemblyInformationalVersion("{version}")]\n',
             encoding='ascii',
         )
-        subprocess.run([str(csc),'/nologo','/target:winexe','/platform:x64','/utf8output','/win32icon:'+str(HERE/'assets/icon.ico'),'/out:'+str(out/'RCBridge.exe'),'/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',*['/reference:'+str(f) for f in out.glob('Microsoft.Web.*.dll')],str(HERE/'Workstation.cs'),str(metadata)],check=True)
+        subprocess.run([str(csc),'/nologo','/target:winexe','/platform:x64','/utf8output','/win32icon:'+str(HERE/'assets/icon.ico'),'/out:'+str(out/'RCBridge.exe'),'/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','/reference:System.Web.Extensions.dll',*['/reference:'+str(f) for f in out.glob('Microsoft.Web.*.dll')],str(HERE/'Workstation.cs'),str(metadata)],check=True)
     if (ROOT/'README.md').exists():shutil.copy2(ROOT/'README.md',out/'使用说明.md')
     shutil.copy2(ROOT/'CHANGELOG.md',out/'CHANGELOG.md')
     return out

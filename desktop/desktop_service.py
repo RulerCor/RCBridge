@@ -109,7 +109,7 @@ def make_handler(key, logon_startup):
                     with self.server.edit_lock:
                         self.send_json(self.startup_settings())
                 except OSError:
-                    self.send_json({'ok': False, 'error': '无法读取启动设置。'}, 400)
+                    self.send_json({'ok': False, 'error': '无法读取启动与关闭设置。'}, 400)
                 return
             if self.path == '/api/contact-directory':
                 from werc_adapter import WeRCError
@@ -164,18 +164,24 @@ def make_handler(key, logon_startup):
             except Exception as e: self.send_json({'ok':False,'error':str(e)},400)
 
         def startup_settings(self):
+            current = _read_config()
             return {'ok': True, 'launch_at_logon': logon_startup.enabled(),
-                    'auto_start_bridge': _read_config().get('auto_start_bridge') is True}
+                    'auto_start_bridge': current.get('auto_start_bridge') is True,
+                    'window_close_behavior': 'exit' if current.get('window_close_behavior') == 'exit' else 'tray'}
 
         def save_startup(self):
             count = int(self.headers.get('Content-Length', 0))
             if not 0 < count <= 256:
-                raise ValueError('启动设置请求无效。')
+                raise ValueError('启动与关闭设置请求无效。')
             change = json.loads(self.rfile.read(count))
-            if (not isinstance(change, dict) or len(change) != 1
-                    or not set(change) <= {'launch_at_logon', 'auto_start_bridge'}
-                    or type(next(iter(change.values()))) is not bool):
-                raise ValueError('每次只能保存一个启动开关。')
+            if not isinstance(change, dict) or len(change) != 1:
+                raise ValueError('每次只能保存一项启动与关闭设置。')
+            field, value = next(iter(change.items()))
+            if field == 'window_close_behavior':
+                if value not in ('tray', 'exit'):
+                    raise ValueError('请选择最小化到托盘或退出程序。')
+            elif field not in ('launch_at_logon', 'auto_start_bridge') or type(value) is not bool:
+                raise ValueError('启动开关设置无效。')
             with self.server.edit_lock:
                 if 'launch_at_logon' in change:
                     logon_startup.set_enabled(change['launch_at_logon'])

@@ -28,9 +28,9 @@ OneBot `reply` 支持微信原生文字引用，需要 WeRC 的引用接口支�
 2. 在已连接微信的 WeRC 中复制「Bot 接入」配置，在 RCBridge 的「设置」中导入，然后填写 OneBot v11 反向 WebSocket 地址及所需令牌。
 3. 保存后关闭并重新打开 RCBridge，点击「启动桥接」。在总览确认两端已连接，再用测试联系人验证实际收发。
 
-「设置 → 启动」可分别开启 **Windows 登录后启动 RCBridge** 和 **启动 RCBridge 后自动开启桥接**。两项默认关闭；第一项仅适用于当前 Windows 用户。
+「设置 → 启动与关闭」可分别开启 **Windows 登录后启动 RCBridge** 和 **启动 RCBridge 后自动开启桥接**。两项默认关闭；第一项仅适用于当前 Windows 用户。
 
-点击窗口右上角的 × 可选择退出或最小化到系统托盘。最小化到托盘不会停止桥接；双击托盘图标可恢复窗口。
+在「设置 → 启动与关闭」选择点 × 后是最小化到托盘（默认）还是退出程序，保存后立即生效，不再弹窗。收进托盘时桥接继续运行，双击托盘图标可恢复，右键可直接退出。
 
 [详细使用与排错](docs/使用指南.md) · [变更记录](CHANGELOG.md) · [许可证](LICENSE)
 
@@ -60,9 +60,9 @@ Proactive sends resolve targets from the current account’s WeRC native observa
 2. In WeRC, connect WeChat and copy the bot connection settings. Import them in RCBridge's Settings, then enter the OneBot v11 reverse WebSocket URL and any required token.
 3. Save, close and reopen RCBridge, then start the bridge. Check that both connections are up and verify message delivery with a test contact.
 
-**Settings → Startup** has separate options for opening RCBridge at Windows sign-in and starting the bridge when RCBridge opens. Both are off by default; sign-in startup applies to the current Windows user only.
+**Settings → Startup and close** has separate options for opening RCBridge at Windows sign-in and starting the bridge when RCBridge opens. Both are off by default; sign-in startup applies to the current Windows user only.
 
-The window’s × button offers a choice between exiting and minimizing to the system tray. The bridge keeps running in the tray; double-click its icon to restore the window.
+Under Settings → Startup and close, choose whether × minimizes to the tray (default) or exits. The choice applies immediately without a prompt. The bridge keeps running in the tray; double-click its icon to restore the window or right-click to exit.
 
 [Usage and troubleshooting (Chinese)](docs/使用指南.md) · [Changelog (Chinese)](CHANGELOG.md) · [License](LICENSE)
 

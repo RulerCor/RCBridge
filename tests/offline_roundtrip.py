@@ -507,7 +507,8 @@ def run_startup(bundle, *, retry_manual=False):
         threading.Thread(target=w.serve_forever, daemon=True).start()
         path = Path(tmp) / 'config.json'
         cfg = json.loads((bundle / 'app/bridge/config.example.json').read_text('utf8'))
-        cfg.pop('auto_start_bridge', None)  # older profiles have no flag
+        cfg.pop('auto_start_bridge', None)  # older profiles have no flags
+        cfg.pop('window_close_behavior', None)
         cfg.update(web_port=0, werc_account_id='test-account', werc_token='demo',
                    werc_base_url=f'http://127.0.0.1:{w.server_port}', message_source='werc', send_method='werc',
                    onebot_ws_url=f'ws://127.0.0.1:{listener.getsockname()[1]}/ws', astrbot_config_file='')
@@ -519,7 +520,8 @@ def run_startup(bundle, *, retry_manual=False):
             for automatic in (False, True):
                 with packaged_service(bundle, tmp) as call:
                     settings = call('/api/startup')
-                    assert settings == {'ok': True, 'launch_at_logon': False, 'auto_start_bridge': automatic}, settings
+                    assert settings == {'ok': True, 'launch_at_logon': False, 'auto_start_bridge': automatic,
+                                        'window_close_behavior': 'exit' if automatic else 'tray'}, settings
                     assert call('/status')['running'] == automatic
                     if automatic:
                         assert stream.wait(9), 'Automatic bridge did not recover from WeRC 503'
@@ -527,17 +529,23 @@ def run_startup(bundle, *, retry_manual=False):
                     else:
                         assert checks.empty()
                         for body, authorized, expected in [({'auto_start_bridge': True}, False, 403),
-                                                            ({'auto_start_bridge': 'true'}, True, 400)]:
+                                                            ({'auto_start_bridge': 'true'}, True, 400),
+                                                            ({'window_close_behavior': 'exit'}, False, 403),
+                                                            ({'window_close_behavior': 'ask'}, True, 400),
+                                                            ({'window_close_behavior': True}, True, 400)]:
                             try: call('/api/startup', body, authorized=authorized)
                             except HTTPError as e: assert e.code == expected
                             else: raise AssertionError('Accepted an invalid startup setting')
+                        assert json.loads(path.read_text('utf8')) == cfg
+                        close_mode = call('/api/startup', {'window_close_behavior': 'exit'})
+                        assert close_mode['window_close_behavior'] == 'exit' and not close_mode['auto_start_bridge']
                         updated = call('/api/startup', {'auto_start_bridge': True})
                         assert updated['auto_start_bridge'] and not updated['launch_at_logon']
                         assert not call('/status')['running']  # next launch, not now
-                        assert json.loads(path.read_text('utf8')) == dict(cfg, auto_start_bridge=True)
+                        assert json.loads(path.read_text('utf8')) == dict(cfg, auto_start_bridge=True, window_close_behavior='exit')
         finally:
             w.shutdown()
-    print('PASS: saved startup preference, older profile default, automatic bridge on next launch, WeRC boot order')
+    print('PASS: saved startup and close preferences, older profile defaults, automatic bridge on next launch, WeRC boot order')
 
 
 def run_manual_retry(profile, bundle, listener, ready, stream, checks):

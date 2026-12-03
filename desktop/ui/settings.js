@@ -1,4 +1,4 @@
-const startupControls = ['launch_at_logon', 'auto_start_bridge'].map(id => document.getElementById(id));
+const startupControls = ['launch_at_logon', 'auto_start_bridge', 'window_close_behavior'].map(id => document.getElementById(id));
 const startupFeedback = document.getElementById('startupFeedback');
 let startupBusy = false;
 let startupState;
@@ -9,17 +9,18 @@ async function updateStartup(control) {
   for (const input of startupControls) input.disabled = true;
   try {
     const request = control && {method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({[control.id]:control.checked})};
+      body:JSON.stringify({[control.id]:control.type === 'checkbox' ? control.checked : control.value})};
     const r = await fetch('/api/startup', request);
     const data = await r.json();
-    if (!r.ok || !data.ok) throw Error(data.error || '无法读取启动设置');
+    if (!r.ok || !data.ok) throw Error(data.error || '无法读取启动与关闭设置');
     startupState = data;
-    startupFeedback.textContent = control ? '已保存。' : '更改开关后立即保存。';
+    startupFeedback.textContent = control ? '已保存。' : '更改后自动保存。';
   } catch (e) {
     startupFeedback.textContent = e.message;
   } finally {
     for (const input of startupControls) {
-      input.checked = startupState?.[input.id] === true;
+      if (input.type === 'checkbox') input.checked = startupState?.[input.id] === true;
+      else input.value = startupState?.[input.id] ?? 'tray';
       input.disabled = !startupState;
     }
     startupBusy = false;

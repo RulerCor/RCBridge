@@ -20,6 +20,8 @@ WeRC 发送模式下，OneBot `image` 段中的 GIF 会按内容识别并作为�
 
 OneBot `reply` 支持微信原生文字引用，需要 WeRC 的引用接口支持按接收位置（`position`）定位原消息。WeRC 群消息单独上报。群回复仅引用指定的原消息；发送前无法确认锚点时去掉引用，不猜测。
 
+WeRC 私聊和群聊的入站引用按账号、会话和原消息 ID 精确匹配。匹配后通过标准 `reply` / `get_msg` 提供原文、已核实的发送者、公开卡片链接或可读取的媒体。缓存淘汰或重启后可从 WeRC 保留的原生记录回查；无法定位时只发当前正文，引用预览单独放在 `rcbridge_quote_preview`，不按昵称或同文猜测。
+
 主动发送按当前账号的 WeRC 原生会话记录恢复目标，不按昵称匹配，也不重放旧消息。没有原生记录的会话无法确认；目前 WeRC 群事件不提供成员 ID，OneBot 以 `user_id: 0` 表示未知发送者。发送结果未知时不会自动重发。
 
 ### 快速开始
@@ -51,6 +53,8 @@ The newer WeRC Bot preset includes group-name sync, the friend list, and the cat
 When sending via WeRC, RCBridge detects GIF bytes in OneBot `image` segments and sends them as native emoticons on supported WeRC builds. JPG/PNG still go through the regular image route.
 
 OneBot `reply` supports native WeChat text quotes with a WeRC build that can resolve the original message by receive `position`. WeRC group messages are forwarded individually. Group replies quote only the exact source message; if the anchor cannot be verified before sending, the reply is sent without a quote.
+
+For inbound WeRC quotes in private and group chats, RCBridge matches the account, conversation, and native message ID. A match produces a standard `reply` with the original text, verified sender, public card link, or available media via `get_msg`. After eviction or restart, lookup depends on retained native observations. On a miss, only the current body is sent as message text; the separate `rcbridge_quote_preview` field contains unverified context, not an author or reply ID.
 
 Proactive sends resolve targets from the current account’s WeRC native observations, without matching display names or replaying old messages. Conversations without a matching native record cannot be resolved. WeRC group events currently lack member IDs; OneBot reports an unknown sender as `user_id: 0`. Unconfirmed sends are not retried automatically.
 

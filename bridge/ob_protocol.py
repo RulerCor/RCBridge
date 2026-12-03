@@ -21,6 +21,7 @@ import requests
 
 import state
 import config
+from werc_adapter import WeRC, WeRCError
 from werc_directory import current_account, display_name, roster
 
 log = logging.getLogger("ob11-bridge")
@@ -154,16 +155,43 @@ def _api_get_stranger_info(params: dict) -> dict:
 
 
 def _api_get_msg(params: dict) -> dict:
-    """回查一条已推送的消息（AstrBot 解析「引用」段时会用）。"""
-    rec = state.get_message(params.get("message_id"))
-    if not rec:
+    """Return the original exact observation for a WeRC reference when available."""
+    try:
+        mid = int(params.get('message_id'))
+    except (TypeError, ValueError, OverflowError):
+        return {}
+    if not 0 < mid < 2**31:
+        return {}
+    account = current_account()
+    rec = state.get_message(mid)
+    if rec:
+        key, quote = rec.get('native_key'), rec.get('werc_quote')
+        if (key and key[0] != account) or (quote and quote.get('account_id') != account):
+            return {}
+    if account and (not rec or rec.get('native_media')):
+        source = WeRC.from_config(config.config)
+        if source.account != account:
+            return {}
+        try:
+            original = source.restore_message(mid)
+        except (WeRCError, requests.RequestException) as e:
+            log.warning('WeRC get_msg 回查不可用（%s）', str(e) if isinstance(e, WeRCError) else type(e).__name__)
+            original = None
+        if original:
+            rec = rec or original
+            media = original.get('native_media')
+            if media:
+                segment = source.quoted_media(media, config.IMAGE_MAX_BYTES)
+                if segment:
+                    rec = {**rec, 'segments': [segment]}
+    if not rec or current_account() != account:
         return {}
     is_group = bool(rec.get("is_group"))
     uid = int(rec.get("user_id") or 0)
     payload = {
         "post_type": "message",
         "message_type": "group" if is_group else "private",
-        "message_id": int(params.get("message_id") or 0),
+        "message_id": mid,
         "user_id": uid,
         "self_id": state._self_id_int,
         "time": int(rec.get("ts") or time.time()),
@@ -174,6 +202,8 @@ def _api_get_msg(params: dict) -> dict:
         "font": 0,
         "sender": {"user_id": uid, "nickname": rec.get("sender") or ""},
     }
+    if rec.get("quote_preview"):
+        payload["rcbridge_quote_preview"] = rec["quote_preview"]
     if is_group:
         payload["group_id"] = int(rec.get("group_id") or 0)
     return payload
@@ -414,7 +444,7 @@ async def _handle_ob_api(data: dict):
     handler = _READ_API.get(action)
     if handler is not None:
         try:
-            resp_data["data"] = handler(params)
+            resp_data["data"] = (await asyncio.to_thread(handler, params) if action == "get_msg" else handler(params))
         except Exception as e:
             log.warning("[OB11] %s: %s", action, e)
             resp_data.update(status='failed', retcode=100, data=None)

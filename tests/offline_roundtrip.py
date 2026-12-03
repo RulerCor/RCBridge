@@ -57,6 +57,17 @@ def run(bundle):
     for pos, peer, card in share_cards:
         originals[pos] = row(peer, type_=49, position=pos)
         originals[pos]['card'] = dict(card, thumbnail_url='https://example.test/thumb.png')
+    originals[29] = row('friend', position=29)
+    originals[30] = row('friend', position=30)
+    originals[29]['payload']['route'].update(sender='me', receiver='friend')
+    originals[29]['payload']['message']['text'] = 'hello'  # Identical to the peer's originals.
+    native_reply(30, 29, 'private answer to bot')
+    for pos, target, title in [(31, 8, 'private answer to peer'), (32, 27, 'private answer to card'),
+                               (33, 16, 'private answer to image'), (34, 26, 'private cross-room miss')]:
+        originals[pos] = row('friend', position=pos)
+        native_reply(pos, target, title)
+        originals[pos]['card'] = dict(kind='quote', text=title, author='Mon3tr', quoted_type=1,
+                                      quoted_text='the same preview is not proof')
     group_response = {'account_id':'test-account', 'data':{'sample@chatroom':'Synced title','directory-only@chatroom':'Directory only'}}
     friend_response = {'account_id':'test-account','data_mode':'local_friend_directory','data':[
         {'username':'friend','nickname':'Test friend','remark':'Test remark'},
@@ -81,6 +92,8 @@ def run(bundle):
             if self.path.startswith('/api/v1/messages/native/stream?'):
                 assert self.headers['Last-Event-ID']=='7';connected.wait(4);self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
                 def emit(*positions):
+                    for pos in sorted(set(positions)):
+                        history.append(originals[pos])
                     frame = ''.join(f'event: message.received\nid: {pos}\ndata: '+json.dumps(originals[pos])+'\n\n' for pos in positions)
                     # Flush complete frames through requests' fixed-size stream reads.
                     self.wfile.write((frame + ':' + ' '*256 + '\n\n').encode())
@@ -92,7 +105,7 @@ def run(bundle):
                 if receive_images.wait(12):
                     emit(12, 12, 13, 13, 14, 15, 16, 17, 18)
                 if group_turns.wait(12):
-                    emit(19, 20, 21, 22, 23, 24, 25, 26, 27, 28)
+                    emit(19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34)
                 # Keep the stream open until after the requests, so it never replays.
                 finished.wait(12)
                 return
@@ -175,10 +188,17 @@ def run(bundle):
         try:
             assert ws.request.headers["Authorization"] == "Bearer mock-onebot"
             connected.set()
+            private_replies = {}
+            def read():
+                event = json.loads(ws.recv(timeout=7))
+                if event.get('message_type') == 'private' and event.get('raw_message', '').startswith('private '):
+                    private_replies[event['raw_message']] = event
+                return event
+
             def call(action, params=None, *, before_inbound=False):
                 ws.send(json.dumps({'action':action,'params':params or {},'echo':action}))
                 while True:
-                    response = json.loads(ws.recv(timeout=7))
+                    response = read()
                     if before_inbound:
                         assert response.get('post_type') != 'message', 'Old observations must not be forwarded'
                     if response.get('echo') == action: return response
@@ -281,11 +301,11 @@ def run(bundle):
             group_events = []
             private_shares = {}
             while len(group_events) < 7 or len(private_shares) < 2:
-                event = json.loads(ws.recv(timeout=7))
+                event = read()
                 if event.get('post_type') == 'message':
                     if event['message_type'] == 'group':
                         group_events.append(event)
-                    else:
+                    elif event['raw_message'] not in private_replies:
                         private_shares[event['user_id']] = event['message']
             first, second, context, followup, unresolved, command, share = group_events
             assert share['message'] == [{'type':'text','data':{'text':f'网页分享\n{share_url}'}}], share
@@ -322,6 +342,30 @@ def run(bundle):
                 assert sent[-1][0] == '/api/v1/messages/send-text' and sent[-1][1]['text'] == 'unquoted group reply'
             send_result = call('send_group_msg', {'group_id':group['group_id'], 'message':quoted(first['message_id'], 'uncertain')})
             assert send_result['data']['error'] == {'phase': 'outbox', 'code': 'outbox_unknown'}, send_result
+            while len(private_replies) < 5:
+                read()
+            expected = {
+                'private answer to bot': (private['self_id'], 'hello'),
+                'private answer to peer': (private['user_id'], 'hello'),
+                'private answer to card': (private['user_id'], f'邀请阅读 <说明>\n{app_url}'),
+                'private answer to image': (private['user_id'], '[图片]'),
+            }
+            anchors = set()
+            for title, (uid, body) in expected.items():
+                e = private_replies[title]
+                reply, current = e['message']
+                assert reply['type'] == 'reply' and e['user_id'] == private['user_id']
+                assert current == {'type': 'text', 'data': {'text': title}}, e
+                anchor = reply['data']['id']
+                anchors.add(anchor)
+                source = call('get_msg', {'message_id': anchor})['data']
+                assert source['raw_message'] == body and source['sender']['user_id'] == uid, source
+                if title.endswith('image'):
+                    assert source['message'] == [{'type': 'image', 'data': {'file': 'base64://' + png_b64}}], source
+            assert len(anchors) == 4
+            e = private_replies['private cross-room miss']
+            assert e['message'] == [{'type':'text','data':{'text':'private cross-room miss'}}], e
+            assert e['rcbridge_quote_preview'] == 'the same preview is not proof'
             result.put(True)
         except Exception as e:result.put(e)
         finally: finished.set()
@@ -412,7 +456,7 @@ def run(bundle):
             expected = [text]*4 + ['/api/v1/media/images'] + [upload_gif, send_gif]*2 + [upload_gif] + [quote]*3 + [text] + [quote]*2 + [text]*2 + [quote]
             assert [path for path, _ in sent] == expected, sent
             assert any(path == text and body.get('username') == 'friend' and body.get('text') == 'offline reply' for path, body in sent)
-            assert image_calls == [('POST', i) for i in range(12, 17)] + [('GET', 16)], image_calls
+            assert image_calls == [('POST', i) for i in range(12, 17)] + [('GET', 16)] * 2, image_calls
             dashboard = json.load(opener.open(Request(base+'/status', headers=headers), timeout=5))['log']
             for status, code, retryable in image_errors.values():
                 logs = [line for line in dashboard.splitlines() if code in line]

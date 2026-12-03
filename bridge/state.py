@@ -12,7 +12,9 @@ AI 服务：AstrBot 通过 aiocqhttp (OneBot v11) 接入
 """
 
 # 共享状态：所有模块通过 import state 访问这些变量
+from contextlib import closing
 import hashlib
+import sqlite3
 import os
 from pathlib import Path
 import threading
@@ -260,7 +262,8 @@ def next_message_id() -> int:
 
 def remember_message(mid: int, sender: str, content: str, contact: str,
                      user_id=None, group_id=None, is_group: bool = False, werc_quote=None,
-                     native_key=None, segments=None) -> None:
+                     native_key=None, segments=None, native_media=None, ts=None,
+                     quote_preview=None) -> None:
     """记录一条已推送消息，供后续 reply 段 / get_msg 回查。"""
     with _msg_lock:
         _msg_store[int(mid)] = {
@@ -273,7 +276,9 @@ def remember_message(mid: int, sender: str, content: str, contact: str,
             "werc_quote": werc_quote,
             "native_key": native_key,
             "segments": segments,
-            "ts": _time.time(),
+            "ts": ts or _time.time(),
+            "native_media": native_media,
+            "quote_preview": quote_preview,
         }
         if len(_msg_store) > _MSG_STORE_MAX:
             for k in sorted(_msg_store)[: len(_msg_store) - _MSG_STORE_MAX]:
@@ -281,21 +286,49 @@ def remember_message(mid: int, sender: str, content: str, contact: str,
 
 
 
-def find_werc_message(key):
-    if key:
-        with _msg_lock:
-            ids = [mid for mid, rec in _msg_store.items() if rec.get('native_key') == key]
-        if len(ids) == 1:
-            return ids[0]
+def _werc_locator_db():
+    path = _msg_id_path.parent / 'werc_message_ids.sqlite3'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    try:
+        db.execute('''CREATE TABLE IF NOT EXISTS locations (
+            mid INTEGER PRIMARY KEY, account TEXT NOT NULL, peer TEXT NOT NULL,
+            server_id TEXT NOT NULL, position INTEGER NOT NULL,
+            UNIQUE (account, peer, server_id, position))''')
+    except sqlite3.Error:
+        db.close()
+        raise
+    return db
+
+
+def werc_locator(account, *, mid=None, key=None):
+    """Only locators are persisted, not bodies, sender names, media or credentials."""
+    with closing(_werc_locator_db()) as db:
+        if key is not None and key[0] == account:
+            rows = db.execute('SELECT mid, account, peer, server_id, position FROM locations '
+                              'WHERE account=? AND peer=? AND server_id=? LIMIT 2', key).fetchall()
+        elif mid is not None:
+            rows = db.execute('SELECT mid, account, peer, server_id, position FROM locations '
+                              'WHERE account=? AND mid=?', (account, mid)).fetchall()
+        else:
+            return None
+    if len(rows) == 1:
+        identity, account, peer, server_id, position = rows[0]
+        return identity, (account, peer, server_id), position
     return None
 
 
-def note_werc_outgoing(key, text):
-    if find_werc_message(key) is not None:
-        return
-    remember_message(next_message_id(), '机器人', text, '', user_id=_self_id_int,
-                     group_id=_wxid_to_int(key[1]), is_group=True, native_key=key,
-                     segments=[{'type': 'text', 'data': {'text': text}}])
+def werc_message_id(key, position):
+    """An individual native observation keeps the same OneBot ID across restarts."""
+    with closing(_werc_locator_db()) as db, db:
+        where = ' WHERE account=? AND peer=? AND server_id=? AND position=?'
+        args = (*key, position)
+        row = db.execute('SELECT mid FROM locations' + where, args).fetchone()
+        if row is None:
+            db.execute('INSERT OR IGNORE INTO locations VALUES (?, ?, ?, ?, ?)',
+                       (next_message_id(), *args))
+            row = db.execute('SELECT mid FROM locations' + where, args).fetchone()
+        return row[0]
 
 
 def get_message(mid) -> Optional[dict]:

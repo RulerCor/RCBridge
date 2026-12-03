@@ -499,13 +499,15 @@ def packaged_service(bundle, profile):
             text=True, encoding='utf8') as proc:
         try:
             line = proc.stdout.readline(); assert line.startswith('RCBRIDGE_READY'), line
-            base = 'http://127.0.0.1:' + line.split()[1]
+            port = int(line.split()[1])
+            base = f'http://127.0.0.1:{port}'
 
             def call(url, data=None, authorized=True):
                 body = json.dumps(data).encode() if data is not None else None
                 headers = {'X-RCBridge-Session': key} if authorized else {}
                 return json.load(opener.open(Request(base + url, data=body, headers=headers), timeout=5))
 
+            call.port = port
             yield call
         finally:
             proc.stdin.close()
@@ -641,8 +643,25 @@ def run_manual_retry(profile, bundle, listener, ready, stream, checks):
     print('PASS: manual startup retry after WeRC and OneBot were both unavailable')
 
 
+def run_control_port_collision(bundle):
+    config = json.loads((bundle/'app/bridge/config.example.json').read_text('utf8'))
+    config.update(web_port=0, auto_start_bridge=False)
+    with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+        (Path(first)/'config.json').write_text(json.dumps(config), 'utf8')
+        with packaged_service(bundle, first) as left:
+            (Path(second)/'config.json').write_text(json.dumps(dict(config, web_port=left.port)), 'utf8')
+            with packaged_service(bundle, second) as right:
+                assert left.port != right.port
+                assert not left('/status')['running'] and not right('/status')['running']
+                try: right('/status', authorized=False)
+                except HTTPError as e: assert e.code == 403
+                else: raise AssertionError('The fallback port accepted a request without a session key')
+    print('PASS: occupied preferred port stays isolated and the fallback requires authorization')
+
+
 if __name__ == '__main__':
     bundle = Path(sys.argv[1]).resolve()
+    run_control_port_collision(bundle)
     run(bundle)
     run_startup(bundle)
     run_startup(bundle, retry_manual=True)

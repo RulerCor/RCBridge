@@ -3,6 +3,9 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using System.Collections.Generic;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -20,11 +23,8 @@ class Workstation : Form {
     readonly NotifyIcon tray;
     readonly ContextMenuStrip trayMenu;
     Process service; string origin; bool closing, exitRequested;
-    public Workstation() {
-        var home = Environment.GetEnvironmentVariable("RCBRIDGE_HOME");
-        profile = string.IsNullOrEmpty(home)
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RCBridge")
-            : Path.GetFullPath(home);
+    Workstation(string profile) {
+        this.profile=profile;
         Text="RCBridge"; Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);Width=1180;Height=820;MinimumSize=new Size(740,550);
         StartPosition=FormStartPosition.CenterScreen;view.Dock=DockStyle.Fill;Controls.Add(view);Shown+=async(s,e)=>await Open();
         trayMenu = new ContextMenuStrip();
@@ -123,6 +123,34 @@ class Workstation : Form {
     [STAThread]static void Main(string[] args){
         if(args.Length==2 && args[0]=="--profile")
             Environment.SetEnvironmentVariable("RCBRIDGE_HOME",Path.GetFullPath(args[1]));
-        Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);Application.Run(new Workstation());
+        var home = Environment.GetEnvironmentVariable("RCBRIDGE_HOME");
+        var profile = string.IsNullOrEmpty(home)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RCBridge")
+            : Path.GetFullPath(home);
+        var profileKey = profile.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).ToUpperInvariant();
+        string name;
+        using (var sha = SHA256.Create())
+            name = @"Local\RCBridge." + BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(profileKey))).Replace("-", "");
+
+        // Create the signal before taking the lock so an early second launch can queue activation.
+        using (var activate = new EventWaitHandle(false, EventResetMode.AutoReset, name + ".activate"))
+        using (var instance = new Mutex(false, name)) {
+            bool first;
+            try { first = instance.WaitOne(0); }
+            catch (AbandonedMutexException) { first = true; }
+            if (!first) { activate.Set(); return; }
+            try {
+                Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+                using (var host = new Workstation(profile)) {
+                    var handle = host.Handle; // BeginInvoke needs a handle even during startup.
+                    var listener = ThreadPool.RegisterWaitForSingleObject(activate, (unused, timedOut) => {
+                        try { host.BeginInvoke((Action)(() => { if (!host.closing) host.RestoreWindow(); })); }
+                        catch (InvalidOperationException) { } // The window closed while activation was queued.
+                    }, null, Timeout.Infinite, false);
+                    try { Application.Run(host); }
+                    finally { listener.Unregister(null); }
+                }
+            } finally { instance.ReleaseMutex(); }
+        }
     }
 }

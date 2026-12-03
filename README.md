@@ -30,7 +30,7 @@ OneBot `reply` 支持微信原生文字引用，需要 WeRC 的引用接口支�
 
 「设置 → 启动与关闭」可分别开启 **Windows 登录后启动 RCBridge** 和 **启动 RCBridge 后自动开启桥接**。两项默认关闭；第一项仅适用于当前 Windows 用户。
 
-在「设置 → 启动与关闭」选择点 × 后是最小化到托盘（默认）还是退出程序，保存后立即生效，不再弹窗。收进托盘时桥接继续运行，双击托盘图标可恢复，右键可直接退出。
+在「设置 → 启动与关闭」选择点 × 后是最小化到托盘（默认）还是退出程序，保存后立即生效，不再弹窗。收进托盘时桥接继续运行，左键单击托盘图标可恢复，右键可直接退出。
 
 [详细使用与排错](docs/使用指南.md) · [变更记录](CHANGELOG.md) · [许可证](LICENSE)
 
@@ -62,7 +62,7 @@ Proactive sends resolve targets from the current account’s WeRC native observa
 
 **Settings → Startup and close** has separate options for opening RCBridge at Windows sign-in and starting the bridge when RCBridge opens. Both are off by default; sign-in startup applies to the current Windows user only.
 
-Under Settings → Startup and close, choose whether × minimizes to the tray (default) or exits. The choice applies immediately without a prompt. The bridge keeps running in the tray; double-click its icon to restore the window or right-click to exit.
+Under Settings → Startup and close, choose whether × minimizes to the tray (default) or exits. The choice applies immediately without a prompt. The bridge keeps running in the tray; left-click its icon once to restore the window or right-click to exit.
 
 [Usage and troubleshooting (Chinese)](docs/使用指南.md) · [Changelog (Chinese)](CHANGELOG.md) · [License](LICENSE)
 

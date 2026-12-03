@@ -48,6 +48,12 @@ class DesktopCloseSmoke {
                 worker = Field<Process>(host, "service");
                 host.Close();
                 Check(!host.Visible && tray.Visible && !worker.HasExited, "Tray default must keep the worker running");
+                var mouseClick = typeof(NotifyIcon).GetMethod("OnMouseClick", BindingFlags.NonPublic | BindingFlags.Instance);
+                mouseClick.Invoke(tray, new object[] { new MouseEventArgs(MouseButtons.Right, 1, 0, 0, 0) });
+                Check(!host.Visible && tray.Visible, "Right click must not restore the window");
+                mouseClick.Invoke(tray, new object[] { new MouseEventArgs(MouseButtons.Left, 1, 0, 0, 0) });
+                Check(host.Visible && !tray.Visible && !worker.HasExited, "A single left click must restore the running window");
+                host.Close();
                 tray.ContextMenuStrip.Items[0].PerformClick();
                 Check(host.Visible && !tray.Visible, "Tray menu must restore the window");
                 await view.ExecuteScriptAsync(@"{
@@ -68,7 +74,7 @@ class DesktopCloseSmoke {
         Application.Run(host);
         Check(error == null, error == null ? "" : error.ToString());
         Check(finished && worker.WaitForExit(12000), "Exiting must stop the desktop service");
-        Console.WriteLine("PASS: default tray, restore, save via settings UI, immediate direct exit");
+        Console.WriteLine("PASS: default tray, single-click and menu restore, right click stays in tray, save via settings UI, immediate direct exit");
         return 0;
     }
 }

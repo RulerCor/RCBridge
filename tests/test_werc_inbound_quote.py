@@ -107,6 +107,22 @@ assert state.next_message_id() > int(sys.argv[1])
         self.rows[-1] = row('somebody', position=11, server_id='83')  # same position reused
         self.assertEqual(_api_get_msg({'message_id': mid}), {})
 
+    def test_verified_group_author_survives_exact_quote_lookup_after_eviction(self):
+        group = 'friends@chatroom'
+        source = row(group, position=3, server_id='61')
+        source['author'] = {'id': 'friend', 'source': 'wechat_message_database'}
+        source['payload']['message']['text'] = 'not_the_author:\noriginal message'
+        self.rows = [source]
+        mid = self.resolve(group, 4, '61')
+        self.assertIsNotNone(mid)
+        for cached in (True, False):
+            if not cached:
+                state._msg_store.clear()
+            payload = _api_get_msg({'message_id': mid})
+            self.assertEqual(payload['user_id'], state._wxid_to_int('friend'))
+            self.assertEqual(payload['sender']['user_id'], payload['user_id'])
+            self.assertEqual(payload['raw_message'], 'original message')
+
     def test_group_member_is_unknown_even_if_preview_claims_bot(self):
         group = 'friends@chatroom'
         source = row(group, position=3, server_id='61')

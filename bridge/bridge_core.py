@@ -27,7 +27,7 @@ import config
 import wx_msg_parser
 from message_source import create_message_source, extract_media_url, extract_message_id
 from ob_protocol import push_event, make_message_event
-from werc_adapter import WeRCError, native_group_body
+from werc_adapter import WeRCError, native_group_body, werc_sender_id
 from werc_directory import roster
 
 log = logging.getLogger("ob11-bridge")
@@ -413,7 +413,7 @@ class WeFlowBridge:
             return
         peer_id = state._wxid_to_int(peer)
         group_id = peer_id if is_group else 0
-        user_id = 0 if is_group else peer_id
+        user_id = werc_sender_id(data)
         reply_id = None
         if ref is not None and config.MESSAGE_SOURCE == 'werc':
             reply_id = create_message_source().resolve_inbound_reference(data)
@@ -460,6 +460,11 @@ class WeFlowBridge:
         contact = group_name if is_group else sender
         if not is_group:
             state.remember_person(peer, sender)
+        elif user_id:
+            member = data['senderWxid']
+            state.remember_person(member, sender if sender != member else '')
+            state.set_member_name(user_id, sender)
+            state.add_group_member(group_id, user_id, sender)
         state.set_contact(peer_id, contact)
         state.set_session_id(peer_id, peer)
         state.remember_message(mid, sender, raw, contact, user_id=user_id, group_id=group_id,

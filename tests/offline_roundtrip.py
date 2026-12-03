@@ -30,6 +30,8 @@ def run(bundle):
     originals[17]['payload']['message']['text'] = 'image batch marker'
     originals[18] = row('gh_sample', position=18)
     originals.update({pos: row('other@chatroom', position=pos) for pos in range(19, 26)})
+    for pos, member in [(19, 'friend'), (20, 'other_member')]:
+        originals[pos]['author'] = {'id': member, 'source': 'wechat_message_database'}
     for pos in (19, 20):
         originals[pos]['payload']['message']['text'] = 'wxid_sample:\n@Mon3tr\u2005same question'
     originals[21]['payload']['message']['text'] = 'later context only'
@@ -308,6 +310,11 @@ def run(bundle):
                     elif event['raw_message'] not in private_replies:
                         private_shares[event['user_id']] = event['message']
             first, second, context, followup, unresolved, command, share = group_events
+            assert first['user_id'] == private['user_id'] == first['sender']['user_id'], first
+            assert second['user_id'] == second['sender']['user_id'] == _wxid_to_int('other_member'), second
+            assert second['user_id'] != first['user_id'] and not context['user_id'], group_events
+            members = call('get_group_member_list', {'group_id': group['group_id']})['data']
+            assert {member['user_id'] for member in members} == {first['user_id'], second['user_id'], first['self_id']}, members
             assert share['message'] == [{'type':'text','data':{'text':f'网页分享\n{share_url}'}}], share
             assert private_shares == {
                 _wxid_to_int('friend'): [{'type':'text','data':{'text':f'邀请阅读 <说明>\n{app_url}'}}],
@@ -321,6 +328,7 @@ def run(bundle):
                                         {'type':'text', 'data':{'text':'same question'}}]
                 looked_up = call('get_msg', {'message_id':e['message_id']})['data']
                 assert looked_up['message'] == e['message'] and looked_up['raw_message'] == e['raw_message']
+                assert looked_up['sender']['user_id'] == e['user_id'], looked_up
             assert context['message'] == [{'type':'text','data':{'text':'later context only'}}]
             linked, main = followup['message']
             assert linked['type'] == 'reply' and main['data']['text'] == 'follow up question'

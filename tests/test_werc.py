@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import requests
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'bridge'))
-from werc_adapter import WeRC, WeRCError, native_quote_fields, sse_events
+from werc_adapter import WeRC, WeRCError, native_quote_fields, sse_events, werc_sender_id
 import state as bridge_state
 from state import _wxid_to_int
 
@@ -64,6 +64,37 @@ class Contract(unittest.TestCase):
                     self.assertEqual(event['content'], expected)
                     self.assertNotIn('_wercQuote', event)
         self.w.request.assert_not_called()
+
+    def test_verified_group_author_is_stable_across_rooms_and_renames(self):
+        def event(peer, author, nickname):
+            observation = row(peer)
+            observation['author'] = {'id': author, 'source': 'wechat_message_database'}
+            return self.w.event(observation, lambda key: 'Room' if key == peer else nickname)
+
+        private = self.w.event(row('friend'), lambda _: 'Same nickname')
+        first = event('first@chatroom', 'friend', 'Same nickname')
+        renamed = event('second@chatroom', 'friend', 'New nickname')
+        namesake = event('first@chatroom', 'another_friend', 'Same nickname')
+        self.assertEqual(werc_sender_id(first), werc_sender_id(private))
+        self.assertEqual(werc_sender_id(first), werc_sender_id(renamed))
+        self.assertEqual(renamed['senderName'], 'New nickname')
+        self.assertEqual(first['senderName'], namesake['senderName'])
+        self.assertNotEqual(werc_sender_id(first), werc_sender_id(namesake))
+        self.assertNotEqual(first['sessionId'], renamed['sessionId'])
+
+    def test_untrusted_group_author_stays_unknown(self):
+        observation = row('group@chatroom')
+        observation['payload']['group_author_id'] = 'friend'
+        observation['payload']['message']['text'] = 'friend:\nhello'
+        for author in (None, 'friend', {'id': 'friend'}, {'id': 'friend', 'source': 'unknown'},
+                       {'id': 'friend', 'source': 'wechat_private_conversation'},
+                       *({'id': value, 'source': 'wechat_message_database'}
+                         for value in (None, 123, '', ' friend ', 'group@chatroom', 'me'))):
+            with self.subTest(author=author):
+                observation['author'] = author
+                event = self.w.event(observation, lambda _: 'Not a member name')
+                self.assertEqual(werc_sender_id(event), 0)
+                self.assertEqual(event['senderName'], '未标识群成员')
 
     def test_group_envelope(self):
         observation = row('group@chatroom')

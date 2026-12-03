@@ -291,8 +291,16 @@ class WeRC:
         card = row.get('card') or {}
         text = msg.get('text') or ''
         reference = None
+        share_card = kind == 49 and card.get('kind') in ('link', 'app_share')
         if kind == 3:
             text = '[图片]'
+        elif share_card:
+            # Only WeRC's display projection supplies a content URL. Never
+            # recover one from native XML, descriptions, or thumbnail fields.
+            title = card.get('title')
+            title = title if isinstance(title, str) and title.strip() else ''
+            url = card.get('url')
+            text = '\n'.join(value for value in (title, url) if isinstance(value, str) and value.strip())
         elif kind == 49:
             reference = native_quote_fields(native_group_body(msg.get('metadata'))) if room else None
             if reference is not None:
@@ -311,6 +319,7 @@ class WeRC:
                      sourceName=name, groupName=name if room else '', senderName='未标识群成员' if room else name,
                      senderWxid='' if room else peer, talkerId='' if room else peer, rawid=p['id'], type=kind,
                      timestamp=int(time.time()), _roomEnvelope=room)
+        if share_card: event['_wercShareTitle'] = title
         if kind == 3: event['_alphaMediaUrl'] = 'werc-image:' + str(int(row['position']))
         server_id, position = native_server_id(msg.get('native_message_id')), row.get('position')
         if room:

@@ -49,6 +49,22 @@ class Contract(unittest.TestCase):
         for url in ['https://example.com','http://127.0.0.1@other.invalid','http://localhost/api?x=1']:
             with self.assertRaises(ValueError):WeRC(url,'T','A')
     def test_private(self):self.assertEqual(self.w.event(row(),lambda _:None)['senderWxid'],'friend')
+    def test_share_cards_only_use_projected_title_and_url(self):
+        url = 'https://example.test/article?a=1&b=%2F#section'
+        for kind in ('link', 'app_share'):
+            for url_field, expected in (({'url': url}, f'标题\n{url}'),
+                                         ({'url': None}, '标题'), ({}, '标题')):
+                with self.subTest(kind=kind, url_field=url_field):
+                    observation = row(type_=49)
+                    observation['payload']['message'].update(
+                        text='raw fallback', metadata='<msg><url>https://example.test/raw</url></msg>')
+                    observation['card'] = dict(kind=kind, title='标题',
+                                               thumbnail_url='https://example.test/thumb.png', **url_field)
+                    event = self.w.event(observation, lambda _: None)
+                    self.assertEqual(event['content'], expected)
+                    self.assertNotIn('_wercQuote', event)
+        self.w.request.assert_not_called()
+
     def test_group_envelope(self):
         observation = row('group@chatroom')
         observation['payload']['message']['text'] = 'wxid_spoofed:\nhello'

@@ -355,6 +355,8 @@ class WeFlowBridge:
             _talker = str(data.get("talkerId", ""))
             if _talker == _bot or _bot.startswith(_talker) or _talker.startswith(_bot):
                 return "来自机器人本机账号"
+        if "_wercShareTitle" in data:
+            return None  # Already projected as display text by WeRC.
         if msg_type in (34,):  # 34=语音
             return "语音消息（type=34）"
         # 语音占位符仍然丢弃（没有可读内容，且 bot 无法听）。
@@ -399,8 +401,9 @@ class WeFlowBridge:
         ref = data.get('_wercReference')
         reply_id = state.find_werc_message(ref['key']) if ref is not None else None
         nicknames = sorted({nick for nick in config.BOT_NICKNAMES if nick}, key=len, reverse=True)
+        mention_text = data.get('_wercShareTitle', content)  # URL paths are not mentions.
         at_bot = (re.search(r'(?<![\w@])@(?:' + '|'.join(map(re.escape, nicknames))
-                            + r')(?=$|[\s，。！？、,:：!?])', content) if nicknames else None)
+                            + r')(?=$|[\s，。！？、,:：!?])', mention_text) if nicknames else None)
         if state.group_reply_mode == 'mention' and at_bot is None and ref is None:
             self._log_skip(data, '群消息未 @ 机器人或携带引用（mention 模式）')
             return
@@ -414,7 +417,7 @@ class WeFlowBridge:
         text = content
         if at_bot is not None:
             segments.append({'type': 'at', 'data': {'qq': str(state._self_id_int)}})
-            if not content[:at_bot.start()].strip():
+            if '_wercShareTitle' not in data and not content[:at_bot.start()].strip():
                 text = content[at_bot.end():].lstrip()
         if data.get('type') == 3:
             image = self._fetch_image_base64(data)
@@ -484,7 +487,8 @@ class WeFlowBridge:
         #   ① 开了「桥接侧图片描述」→ 走原版 process_image_message（取图 → 描述模型 → 注入文字）
         #   ② 没开（默认）→ 图片原样投递，作为标准 OneBot image 段交给 AstrBot，
         #      AstrBot 自己决定怎么理解（配了图片转述模型就用它，留空则主模型直看）
-        if content == "[图片]":
+        is_share_card = "_wercShareTitle" in data
+        if content == "[图片]" and not is_share_card:
             if (is_group and state.group_reply_mode == "mention"
                     and not state.recent_group_mention(session_id_data, sender_in_group,
                                                        config.IMAGE_AFTER_MENTION_WINDOW)):
@@ -511,7 +515,7 @@ class WeFlowBridge:
         # 用 wx_msg_parser 把 XML 归一化成「人话」再进缓冲 ——
         # 改动前这里会把链接/文件/合并转发的整坨 XML 当文本喂给模型，
         # 而表情/语音则在 ignore_reason() 里被整条丢弃（bot 完全无感）。
-        if config.PARSE_RICH_MESSAGES:
+        if config.PARSE_RICH_MESSAGES and not is_share_card:
             parsed = wx_msg_parser.parse_content(content, config.BOT_NICKNAMES)
             if parsed.kind != wx_msg_parser.KIND_TEXT:
                 self._handle_rich_message(

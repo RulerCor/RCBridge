@@ -45,6 +45,7 @@ def _start_bridge(*, auto_start=False):
 def _stop_bridge():
     with state.run_lock:
         state.running = False
+        state.clear_werc_files()
         state.stop_event.set()
 
         # 切断 SSE 长连接，让 listen_sse() 从阻塞中退出。

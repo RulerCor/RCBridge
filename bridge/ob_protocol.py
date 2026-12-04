@@ -183,7 +183,8 @@ def _api_get_msg(params: dict) -> dict:
             if media:
                 segment = source.quoted_media(media, config.IMAGE_MAX_BYTES)
                 if segment:
-                    rec = {**rec, 'segments': [segment]}
+                    preserved = [seg for seg in (rec.get('segments') or []) if seg['type'] != 'text' or segment['type'] == 'file']
+                    rec = {**rec, 'segments': [*preserved, segment]}
     if not rec or current_account() != account:
         return {}
     is_group = bool(rec.get("is_group"))
@@ -433,8 +434,17 @@ async def _handle_ob_api(data: dict):
     echo = data.get("echo", "")
     log.info(f"[OB11] API: {action} echo={echo}")
 
-    if config.SEND_METHOD == "werc" and action in ("send_msg", "send_group_msg", "send_private_msg"):
-        result = await asyncio.to_thread(state.sender_instance.send_onebot, action, params, state, config)
+    send_actions = ('send_msg', 'send_group_msg', 'send_private_msg')
+    if not isinstance(action, str) or (action not in _READ_API and action not in send_actions):
+        if state._ob_ws:
+            await state._ob_ws.send(json.dumps({'status': 'failed', 'retcode': 1404,
+                                                'wording': '不支持此 OneBot API', 'data': None, 'echo': echo},
+                                               ensure_ascii=False))
+        return
+    if config.SEND_METHOD == "werc" and action in send_actions:
+        sender = state.sender_instance
+        result = (await asyncio.to_thread(sender.send_onebot, action, params, state, config)) if sender else {
+            'status': 'failed', 'retcode': 100, 'wording': 'WeRC 发送器尚未就绪', 'data': None}
         if state._ob_ws:
             await state._ob_ws.send(json.dumps({**result, "echo": echo}, ensure_ascii=False))
         return
@@ -798,6 +808,7 @@ def push_event(event: dict) -> bool:
     """通过 WebSocket 客户端连接向 AstrBot 推送事件。"""
     if not state._ob_ws or not state._ob_ws_loop:
         return False
+    future = None
     try:
         future = asyncio.run_coroutine_threadsafe(
             state._ob_ws.send(json.dumps(event, ensure_ascii=False)),
@@ -806,6 +817,8 @@ def push_event(event: dict) -> bool:
         future.result(timeout=5)
         return True
     except Exception as e:
+        if future is not None and not future.done():
+            future.cancel()  # Do not leave a timed-out write running after the caller retries.
         log.warning(f"[OB11] 推送事件失败: {e}")
         return False
 

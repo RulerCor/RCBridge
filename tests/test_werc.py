@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import requests
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'bridge'))
-from werc_adapter import WeRC, WeRCError, native_quote_fields, sse_events, werc_sender_id
+from werc_adapter import WeRC, WeRCError, native_quote_fields, onebot_segments, sse_events, werc_sender_id
 import state as bridge_state
 from state import _wxid_to_int
 
@@ -112,6 +112,32 @@ class Contract(unittest.TestCase):
         self.assertIsNone(native_quote_fields('<!DOCTYPE msg [<!ENTITY x "evil">]>' + safe))
         self.assertIsNone(native_quote_fields(safe.replace('<appmsg>', '<wrap><appmsg>').replace('</appmsg>', '</appmsg></wrap>')))
         self.assertIsNone(native_quote_fields(safe.replace('main &amp; text', 'x' * 16384)))
+
+    def test_structured_quote_normalizes_native_id_and_does_not_guess_conversation(self):
+        observation = row('room@chatroom', type_=49)
+        observation['payload']['message'].update(text='', metadata=(
+            '<msg><appmsg><type>57</type><title>legacy</title><refermsg><svrid>7</svrid></refermsg></appmsg></msg>'))
+        target = {'conversation': 'room@chatroom', 'server_id': '-1', 'preview': 'card title', 'message_type': 49}
+        observation['quote'] = {'reply_text': 'structured', 'target': target}
+        event = self.w.event(observation, lambda _: None)
+        self.assertEqual(event['content'], 'structured')
+        self.assertEqual(event['_wercReference'], {'key': ('test-account', 'room@chatroom', str(2**64 - 1)), 'preview': 'card title'})
+        for missing in (None, 'other@chatroom'):
+            target['conversation'] = missing
+            event = self.w.event(observation, lambda _: None)
+            self.assertIsNone(event['_wercReference']['key'])  # Never use legacy XML to override this result.
+
+    def test_cq_segments_and_literal_escapes(self):
+        cq = 'hello[CQ:at,qq=42][CQ:image,file=base64://abc,name=comma&#44;file] &amp; &#91;'
+        self.assertEqual(onebot_segments(cq), [
+            {'type': 'text', 'data': {'text': 'hello'}}, {'type': 'at', 'data': {'qq': '42'}},
+            {'type': 'image', 'data': {'file': 'base64://abc', 'name': 'comma,file'}},
+            {'type': 'text', 'data': {'text': ' & ['}}])
+        self.assertEqual(onebot_segments(cq, True), [{'type': 'text', 'data': {'text': cq}}])
+        self.assertEqual(onebot_segments('&#91;CQ:at,qq=42&#93;'), [{'type': 'text', 'data': {'text': '[CQ:at,qq=42]'}}])
+        for unsupported in ('[CQ:unknown,id=1]', '[CQ:image,file=x,file=y]', '[CQ:image'):
+            with self.subTest(unsupported=unsupported), self.assertRaises(ValueError):
+                onebot_segments(unsupported)
 
     def test_reject_ambiguous_and_self_and_wrong_scope(self):
         for patch in [{'route':None},{'schema_version':1},{'account_id':'other'},{'route':{'sender':'me','receiver':'friend','conversation':'friend'}}]:
@@ -323,6 +349,28 @@ class Contract(unittest.TestCase):
             self.assertEqual(body['message']['text'], 'reply')
             self.assertNotIn('selection', body['message'])
         self.assertEqual(self.w.request.call_count, 2)
+
+    def test_native_mention_requires_opt_in_and_verified_member_in_target_group(self):
+        room = 'first@chatroom'
+        other_room = 'second@chatroom'
+        observation = row(room)
+        observation['author'] = {'id': 'friend', 'source': 'wechat_message_database'}
+        self.w._remember_group_author(self.w.event(observation, lambda _: None))
+        self.w._remember_sessions((room, other_room))
+        self.w.request.return_value.json.return_value = {'data': {'state': 'server_accepted'}}
+        text = f'[CQ:at,qq={_wxid_to_int("friend")}] hello'
+        self.assertEqual(self.send(text, room, group=True)['status'], 'ok')
+        self.assertEqual(self.w.request.call_args.args, ('POST', 'messages/send-text'))
+        self.cfg.MENTION_AS_TEXT = False
+        self.assertEqual(self.send(text, room, group=True)['status'], 'ok')
+        call = self.w.request.call_args
+        self.assertEqual(call.args, ('POST', 'messages/send/mention'))
+        message = call.kwargs['json']['message']
+        self.assertEqual((message['username'], message['members'], message['text']), (room, ['friend'], 'hello'))
+        self.w.request.reset_mock()
+        for peer, body in ((other_room, text), (room, '[CQ:at,qq=all] hello'), (room, text.split(' ')[0])):
+            self.assertEqual(self.send(body, peer, group=True)['status'], 'failed')
+        self.w.request.assert_not_called()
 
     def test_unavailable_quote_never_becomes_plain_text(self):
         self.messages[14] = {'werc_quote': dict(self.messages[12]['werc_quote'], username='other')}

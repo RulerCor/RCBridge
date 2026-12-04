@@ -145,6 +145,7 @@ QUOTE_REPLY_NATIVE = config.get("quote_reply_native", False)
 # 把 AstrBot 的 @ 段降级成文字「@昵称 」（默认开）。
 # 微信 UIA 点不出真正的 @，而 at 段此前在出站时被静默丢弃 —— 群里根本看不出
 # 这条回复是在回谁。转成文字后至少能说明对象。
+# WeRC 模式关闭后仅对当前群已验证成员使用原生提醒；未知则拒绝。
 MENTION_AS_TEXT = config.get("mention_as_text", True)
 
 # ============ 项目标识（长期可识别） ============

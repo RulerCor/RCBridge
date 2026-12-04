@@ -14,12 +14,15 @@ AI 服务：AstrBot 通过 aiocqhttp (OneBot v11) 接入
 # 共享状态：所有模块通过 import state 访问这些变量
 from contextlib import closing
 import hashlib
+import secrets
+from collections import OrderedDict
 import sqlite3
 import os
 from pathlib import Path
 import threading
 import time
 from typing import Optional
+from urllib.parse import urlsplit
 
 # ============ 状态控制 ============
 
@@ -545,30 +548,42 @@ def _load_persons() -> None:
         _persons = {}
 
 
-def _save_persons() -> None:
+def _save_persons() -> bool:
+    tmp = _persons_path + '.tmp'
     try:
         _os.makedirs(_os.path.dirname(_persons_path), exist_ok=True)
-        with open(_persons_path, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             _json.dump(_persons, f, ensure_ascii=False, indent=1)
-    except Exception:
-        pass
+        _os.replace(tmp, _persons_path)
+        return True
+    except OSError:
+        return False
+
+
+_persons_dirty = False
 
 
 def remember_person(wxid: str, name: str) -> None:
-    """记录一个人的稳定身份与展示名（供面板「成员与权限」展示）。
-
-    只收真实 wxid：合成键（群ID_昵称）含 @chatroom，不入册。
-    """
+    """Record a stable native ID; save only changed entries."""
+    global _persons_dirty
     if not wxid or "@" in wxid:
         return
     with _api_lock:
-        p = _persons.setdefault(wxid, {"names": [], "uid": _wxid_to_int(wxid)})
-        p["uid"] = _wxid_to_int(wxid)
+        uid = _wxid_to_int(wxid)
+        p = _persons.get(wxid)
+        if p is None:
+            p = _persons[wxid] = {"names": [], "uid": uid}
+            _persons_dirty = True
+        if p['uid'] != uid:
+            p['uid'] = uid
+            _persons_dirty = True
         name = (name or "").strip()
         if name and name not in p["names"]:
             p["names"].insert(0, name)
             del p["names"][6:]
-        _save_persons()
+            _persons_dirty = True
+        if _persons_dirty:
+            _persons_dirty = not _save_persons()
 
 
 def all_persons() -> dict:
@@ -772,3 +787,52 @@ _load_muted_sessions()
 
 # 群聊回复模式（运行时可变，启动时从 config 初始化）
 group_reply_mode = "all"
+
+# Bounded in-memory hand-off for local desktop OneBot clients. URLs contain a
+# random capability, never a WeRC bearer, account identifier or filesystem path.
+werc_file_port = 0
+_werc_files = OrderedDict()
+_werc_files_lock = threading.Lock()
+
+
+def werc_file_origin():
+    import config
+    host = urlsplit(config.ASTRBOT_OB_URL).hostname
+    if running and werc_file_port and host in ('127.0.0.1', 'localhost', '::1'):
+        return f'http://127.0.0.1:{werc_file_port}'
+    return ''
+
+
+def clear_werc_files():
+    with _werc_files_lock:
+        _werc_files.clear()
+
+
+def werc_file_segment(data, name):
+    origin = werc_file_origin()
+    if not origin or not data or len(data) > 8 * 1024**2:
+        return None
+    name = ''.join(c for c in name.replace('\\', '/').rsplit('/', 1)[-1] if c.isprintable())[:180] or '微信附件'
+    token = secrets.token_urlsafe(24)
+    now = time.monotonic()
+    with _werc_files_lock:
+        while _werc_files and next(iter(_werc_files.values()))[0] <= now:
+            _werc_files.popitem(last=False)
+        size = sum(len(row[2]) for row in _werc_files.values())
+        while _werc_files and (len(_werc_files) >= 32 or size + len(data) > 32 * 1024**2):
+            size -= len(_werc_files.popitem(last=False)[1][2])
+        _werc_files[token] = (now + 600, name, data)
+    return {'type': 'file', 'data': {'name': name, 'url': origin + '/weixin-file/' + token}}
+
+
+def werc_file_content(token):
+    if not werc_file_origin():
+        return None
+    with _werc_files_lock:
+        row = _werc_files.get(token)
+        if row is None:
+            return None
+        if row[0] <= time.monotonic():
+            del _werc_files[token]
+            return None
+        return row[1:]

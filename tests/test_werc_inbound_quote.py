@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_werc import row
 import config
@@ -43,6 +43,8 @@ class InboundQuote(unittest.TestCase):
             return {'data': rows, 'next_cursor': rows[-1]['position'] if rows else after}
 
         self.w.page = page
+        self.lookup = self.enterContext(patch.object(self.w, 'request', side_effect=WeRCError(
+            'messages/native/lookup', 404, 'NOT_FOUND', retryable=False)))
         self.enterContext(patch.object(config, 'MESSAGE_SOURCE', 'werc'))
         self.enterContext(patch.dict(config.config, {'werc_account_id': self.w.account}))
         self.enterContext(patch.object(WeRC, 'from_config', return_value=self.w))
@@ -52,6 +54,38 @@ class InboundQuote(unittest.TestCase):
         self.assertEqual(event['content'], 'current body')
         self.assertEqual(event['_wercReference']['preview'], 'preview only')
         return self.w.resolve_inbound_reference(event)
+
+    def test_native_lookup_is_used_without_scanning_and_keeps_full_id(self):
+        source = row(position=2, server_id='18446744073709551615')
+        self.lookup.side_effect = None
+        self.lookup.return_value = Mock(**{'json.return_value': {'data': source}})
+        mid = self.resolve('friend', 700, '-1')
+        self.assertIsNotNone(mid)
+        self.assertEqual(self.reads, [])
+        self.lookup.assert_called_once_with('GET', 'messages/native/lookup', params={
+            'account_id': self.w.account, 'conversation': 'friend', 'server_id': '18446744073709551615',
+        }, timeout=(1, 3))
+        self.assertEqual(_api_get_msg({'message_id': mid})['raw_message'], source['payload']['message']['text'])
+
+    def test_native_lookup_miss_or_conflict_never_scans(self):
+        self.rows = [row(position=1, server_id='77')]
+        for status, code in ((404, 'MESSAGE_NOT_IN_OBSERVATIONS'), (409, 'MESSAGE_ID_AMBIGUOUS'),
+                             (403, 'FORBIDDEN'), (429, 'BUSY')):
+            with self.subTest(code=code):
+                self.lookup.side_effect = WeRCError('messages/native/lookup', status, code)
+                self.assertIsNone(self.resolve('friend', 2, '77'))
+        self.assertEqual(self.reads, [])
+
+    def test_native_lookup_verifies_the_returned_identity_and_position(self):
+        wrong_account = row(position=1, server_id='77')
+        wrong_account['payload']['account_id'] = 'different-account'
+        self.lookup.side_effect = None
+        for source in (None, wrong_account, row('elsewhere', position=1, server_id='77'),
+                       row(position=1, server_id='78'), row(position=2, server_id='77')):
+            with self.subTest(source=source):
+                self.lookup.return_value = Mock(**{'json.return_value': {'data': source}})
+                self.assertIsNone(self.resolve('friend', 2, '77'))
+        self.assertEqual(self.reads, [])
 
     def test_eviction_and_fresh_process_restore_same_id_by_exact_position(self):
         source = row(position=2, server_id='9007199254740993')

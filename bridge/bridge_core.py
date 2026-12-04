@@ -495,22 +495,24 @@ class WeFlowBridge:
             return
         nicknames = sorted({nick for nick in config.BOT_NICKNAMES if nick}, key=len, reverse=True)
         # Only authored text can match a configured @ nickname; derived previews cannot.
-        at_bot = (re.search(r'(?<![\w@])@(?:' + '|'.join(map(re.escape, nicknames))
+        at_match = (re.search(r'(?<![\w@])@(?:' + '|'.join(map(re.escape, nicknames))
                             + r')(?=$|[\s，。！？、,:：!?])', content)
-                  if is_group and nicknames and (data['type'] == 1 or ref is not None) else None)
+                    if is_group and nicknames and (data['type'] == 1 or ref is not None) else None)
+        native_at = data.get('_wercAtBot')
+        at_bot = bool(at_match) if native_at is None else native_at
         member = data['senderWxid']
         mention_key = (data['_wercAccount'], peer, member) if is_group and user_id and member else None
         now = time.monotonic()
         media = data.get('_wercMedia')
         can_follow_mention = (mention_key and media and mention_key in self._werc_mentions
                               and now - self._werc_mentions[mention_key] <= config.IMAGE_AFTER_MENTION_WINDOW)
-        if is_group and state.group_reply_mode == 'mention' and at_bot is None and ref is None and not can_follow_mention:
+        if is_group and state.group_reply_mode == 'mention' and not at_bot and ref is None and not can_follow_mention:
             if media and mention_key:
                 waiting = self._werc_media_waiting.get(mention_key, ())
                 self._remember_werc_window(self._werc_media_waiting, mention_key, [*waiting[-2:], (now, data)])
             self._log_skip(data, '群消息未 @ 机器人或携带引用（mention 模式）')
             return
-        if is_group and data['type'] == 1 and content.lstrip().startswith('/') and at_bot is None:
+        if is_group and data['type'] == 1 and content.lstrip().startswith('/') and not at_bot:
             self._log_skip(data, '群指令未 @ 机器人')
             return
         reply_id = adapter.resolve_inbound_reference(data) if ref is not None else None
@@ -519,10 +521,10 @@ class WeFlowBridge:
             segments.append({'type': 'reply', 'data': {'id': str(reply_id)}})
         text = content
         waiting = []
-        if at_bot is not None:
+        if at_bot:
             segments.append({'type': 'at', 'data': {'qq': str(state._self_id_int)}})
-            if not content[:at_bot.start()].strip():
-                text = content[at_bot.end():].lstrip()
+            if at_match and not content[:at_match.start()].strip():
+                text = content[at_match.end():].lstrip()
             if mention_key:
                 self._remember_werc_window(self._werc_mentions, mention_key, now)
                 waiting = [item for ts, item in self._werc_media_waiting.pop(mention_key, ())

@@ -65,6 +65,22 @@ class Contract(unittest.TestCase):
                     self.assertNotIn('_wercQuote', event)
         self.w.request.assert_not_called()
 
+    def test_legacy_file_remains_readable_from_app_subtype(self):
+        sample = row(type_=49, position=7)
+        sample['payload']['message']['metadata'] = '<msg><appmsg><type>6</type><title>legacy.txt</title></appmsg></msg>'
+        event = self.w.event(sample, lambda _: None)
+        self.assertEqual(event['content'], '[文件] legacy.txt')
+        self.assertEqual(event['_wercMedia'], (49, 7))
+
+    def test_unsupported_short_video_stays_a_placeholder(self):
+        event = self.w.event(row(type_=62, position=7), lambda _: None)
+        self.assertEqual(event['content'], '[微信短视频]')
+        path = 'messages/native/7/video'
+        self.w.request.side_effect = [WeRCError(path, 404, 'ASSET_NOT_FOUND'),
+                                      WeRCError(path, 422, 'RECEIVED_VIDEO_INVALID', retryable=False)]
+        self.assertIsNone(self.w.quoted_media(event['_wercMedia'], 10, live=True))
+        self.assertEqual([c.args for c in self.w.request.call_args_list], [('GET', path), ('POST', path)])
+
     def test_verified_group_author_is_stable_across_rooms_and_renames(self):
         def event(peer, author, nickname):
             observation = row(peer)

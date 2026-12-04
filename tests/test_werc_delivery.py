@@ -73,6 +73,35 @@ class Delivery(unittest.TestCase):
             result = bridge._werc_delivery.get_nowait()
             self.assertEqual([part['type'] for part in result['message']], ['at', 'text', 'image'])
 
+    def test_mention_only_prefers_database_members_over_text(self):
+        adapter = WeRC('http://127.0.0.1:5031', 'test-only', 'test-account')
+        bridge = WeFlowBridge(adapter)
+        with patch.object(config, 'BOT_NICKNAMES', ['Testbot']), patch.object(state, 'running', True), \
+             patch.object(state, 'group_reply_mode', 'mention'), patch.object(bridge, '_werc_message_id', return_value=10), \
+             patch.multiple(state, remember_message=Mock(), set_contact=Mock(), set_session_id=Mock()):
+            cases = [
+                ('@NewName hello', ['me'], False, 'wechat_message_database', '@NewName hello'),
+                ('@Testbot no', ['someone'], False, 'wechat_message_database', None),
+                ('@Testbot no', [], True, 'wechat_message_database', None),
+                ('@Testbot no', [], False, 'wechat_message_database', None),
+                ('@Testbot legacy', [], False, 'unknown', 'legacy'),
+                ('@NewName no', ['me'], False, 'unknown', None),
+            ]
+            for pos, (text, ids, everyone, source, expected) in enumerate(cases, 1):
+                with self.subTest(text=text, ids=ids, source=source):
+                    sample = row('sample@chatroom', position=pos)
+                    sample['payload']['message']['text'] = text
+                    sample['mentions'] = {'member_ids': ids, 'all': everyone, 'source': source}
+                    bridge._forward_werc_single(adapter.event(sample, lambda _: None), adapter)
+                    if expected is None:
+                        self.assertTrue(bridge._werc_delivery.empty())
+                    else:
+                        sent = bridge._werc_delivery.get_nowait()
+                        self.assertEqual(sent['message'], [
+                            {'type': 'at', 'data': {'qq': str(state._self_id_int)}},
+                            {'type': 'text', 'data': {'text': expected}},
+                        ])
+
     def test_person_registry_skips_unchanged_writes(self):
         with patch.object(state, '_persons', {}), patch.object(state, '_persons_dirty', False), \
              patch.object(state, '_save_persons', return_value=True) as save:

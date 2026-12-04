@@ -77,10 +77,10 @@ def run(bundle):
         originals[pos] = row('enterprise@im.chatroom' if pos != 43 else 'friend', type_=typ, position=pos)
         if typ != 1:
             originals[pos]['payload']['message'].update(text='', metadata='<msg>hidden native metadata</msg>')
-    originals[38]['payload']['message']['metadata'] = '<msg><appmsg><type>6</type><title>示例.txt</title></appmsg></msg>'
+    originals[38]['file'] = {'name': '示例.txt', 'size_bytes': None, 'extension': 'txt'}
     originals[39]['card'] = {'kind': 'contact', 'nickname': 'Example contact', 'username': 'not-for-display'}
     originals[40]['card'] = {'kind': 'location', 'label': 'Example place', 'latitude': '1.1', 'longitude': '2.2'}
-    originals[41]['card'] = {'kind': 'forward', 'title': 'Merged', 'entries': [{'author': 'Alice', 'text': 'Nested hello'}]}
+    originals[41]['card'] = {'kind': 'forward', 'title': 'Merged', 'entries': [{'author': 'Alice', 'text': 'Nested hello'}, {'video_available': True}]}
     originals[42]['card'] = {'kind': 'record', 'detail': {'kind': 'revoke', 'text': 'not-a-chat-message'}}
     originals[43]['payload']['message']['text'] = '可以发一下邀请链接吗？'
     voice_bytes = b'RIFF-synthetic-voice'
@@ -89,7 +89,8 @@ def run(bundle):
     rich_media = {'/api/v1/messages/native/35/voice': ('audio/wav', voice_bytes),
                   '/api/v1/messages/native/36/video': ('video/mp4', video_bytes),
                   '/api/v1/messages/native/37/emoticon': ('image/gif', GIF_BYTES),
-                  '/api/v1/messages/native/38/file': ('application/octet-stream', file_bytes)}
+                  '/api/v1/messages/native/38/file': ('application/octet-stream', file_bytes),
+                  '/api/v1/messages/native/44/video': ('video/mp4', video_bytes)}
     rich_downloaded = set()
     group_response = {'account_id':'test-account', 'data':{'sample@chatroom':'Synced title','directory-only@chatroom':'Directory only'}}
     friend_response = {'account_id':'test-account','data_mode':'local_friend_directory','data':[
@@ -154,7 +155,20 @@ def run(bundle):
                 self.send_response(200); self.send_header('Content-Type', 'image/png'); self.end_headers()
                 self.wfile.write(base64.b64decode(png_b64))
                 return
-            if self.path.startswith('/api/v1/messages/native?'):
+            if media_path == '/api/v1/messages/native/lookup':
+                q = parse_qs(urlsplit(self.path).query)
+                assert q['account_id'] == ['test-account']
+                if q['conversation'] != ['friend']:
+                    self.reply({'error': {'code': 'NOT_FOUND', 'retryable': False}}, 404)
+                    return  # Exercise the old WeRC router as well as the newer lookup.
+                matches = [r for r in history if r['payload']['route']['conversation'] == 'friend'
+                           and r['payload']['message']['native_message_id'] == q['server_id'][0]]
+                assert len(matches) <= 1
+                if matches:
+                    self.reply({'data': matches[0]})
+                else:
+                    self.reply({'error': {'code': 'MESSAGE_NOT_IN_OBSERVATIONS'}}, 404)
+            elif self.path.startswith('/api/v1/messages/native?'):
                 # Discovery sees a known group while the imported contact snapshot is empty.
                 query = parse_qs(urlsplit(self.path).query)
                 assert query['account_id'] == ['test-account']
@@ -431,10 +445,11 @@ def run(bundle):
                     by_format[event['rcbridge_format']] = event
                 elif event.get('raw_message') == '可以发一下邀请链接吗？':
                     private_text = event
-            for kind, seg, data in [('voice', 'record', voice_bytes), ('video', 'video', video_bytes), ('emoticon', 'image', GIF_BYTES)]:
+            for kind, seg, data in [('voice', 'record', voice_bytes), ('video', 'video', video_bytes), ('short_video', 'video', video_bytes), ('emoticon', 'image', GIF_BYTES)]:
                 assert by_format[kind]['message'] == [{'type': seg, 'data': {'file': 'base64://' + base64.b64encode(data).decode()}}]
             file = next(s['data'] for s in by_format['file']['message'] if s['type'] == 'file')
             assert file['name'] == '示例.txt'
+            assert by_format['file']['raw_message'] == '[文件] 示例.txt'
             assert urlsplit(file['url']).hostname == '127.0.0.1'
             client = build_opener(ProxyHandler({}))
             with client.open(file['url'], timeout=4) as download:
@@ -445,7 +460,8 @@ def run(bundle):
             assert by_format['contact']['raw_message'] == '[名片] Example contact'
             assert by_format['location']['raw_message'] == '[位置] Example place'
             assert 'Alice：Nested hello' in by_format['forward']['raw_message']
-            assert '[微信短视频' in by_format['short_video']['raw_message']
+            assert '[转发内视频]' in by_format['forward']['raw_message']
+            assert by_format['short_video']['raw_message'] == '[微信短视频]'
             assert notice['post_type'] == 'notice' and notice['sub_type'] == 'revoke'
             assert notice['rcbridge_summary'] == '[撤回]' and 'message' not in notice
             result.put(True)

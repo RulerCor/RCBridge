@@ -22,12 +22,13 @@ from state import _wxid_to_int
 
 log = logging.getLogger('ob11-bridge')
 MEDIA = {'image': ('images', 'image'), 'file': ('files', 'file'), 'video': ('videos', 'video'), 'record': ('audio', 'voice')}
-# Native read routes with a OneBot projection. Type 49 is only used after confirming app subtype 6.
+# Native read routes with a OneBot projection. Type 49 needs a confirmed file projection.
 QUOTE_MEDIA = {3: ('image', 'image', 'image/', '[图片]'),
                34: ('voice', 'record', 'audio/', '[语音]'),
                43: ('video', 'video', 'video/', '[视频]'),
                47: ('emoticon', 'image', 'image/', '[表情]'),
-               49: ('file', 'file', 'application/octet-stream', '[文件]')}
+               49: ('file', 'file', 'application/octet-stream', '[文件]'),
+               62: ('video', 'video', 'video/', '[微信短视频]')}
 MEDIA_LOCK = threading.Lock()
 MEDIA_BYTES_LIMIT = 8 * 1024**2
 NOTICE_LABELS = {37: '好友验证', 50: '通话', 10000: '系统通知', 10002: '系统通知',
@@ -134,6 +135,7 @@ def _forward_preview(card, depth=0):
             body = _display(item.get('text'), 240) or _display(detail.get('title'), 120)
             if not body:
                 body = ('[转发内图片]' if item.get('image_available') is True else
+                        '[转发内视频]' if item.get('video_available') is True else
                         '[转发内附件]' if item.get('file_available') is True else '[非文本条目]')
             lines.append((author + '：' if author else '') + body)
             nested = item.get('nested')
@@ -178,9 +180,19 @@ def _card_summary(kind, card, metadata):
             name = _display(_leaf(app, 'title'), 180)
             return '[文件]' + (' ' + name if name else ''), 'file', True, ''
         return '[其他微信卡片]', 'unknown_card', False, ''
-    if kind == 62:
-        return '[微信短视频：当前接口不可取原件]', 'short_video', False, ''
     return f'[未支持的微信消息类型 {kind}]', 'unknown', False, 'unsupported'
+
+
+def _mentions_login_account(mentions, login_id):
+    """None means unavailable, not a verified absence of mentions."""
+    if not isinstance(mentions, dict) or mentions.get('source') != 'wechat_message_database':
+        return None
+    members = mentions.get('member_ids')
+    if (not isinstance(members, list) or len(members) > 256 or type(mentions.get('all')) is not bool
+            or not all(isinstance(member, str) and WECHAT_ID.fullmatch(member) and '@' not in member
+                       for member in members)):
+        return None
+    return login_id in members  # @all must never trigger a direct mention to the Bot.
 
 
 def sse_events(lines):
@@ -443,7 +455,8 @@ class WeRC:
             metadata = native_group_body(metadata)
         reference, notice = None, ''
         media_kind = kind if kind in QUOTE_MEDIA and kind != 49 else None
-        format_name = {1: 'text', 3: 'image', 34: 'voice', 43: 'video', 47: 'emoticon'}.get(kind, '')
+        format_name = {1: 'text', 3: 'image', 34: 'voice', 43: 'video', 47: 'emoticon',
+                       62: 'short_video'}.get(kind, '')
         share_card = kind == 49 and card.get('kind') in ('link', 'app_share')
         if media_kind:
             text = _media_label(kind)
@@ -481,6 +494,8 @@ class WeRC:
             text = _display(card.get('text'))
             preview = _display(card.get('quoted_text')) or _media_label(card.get('quoted_type'))
             reference, format_name = (text, '', preview), 'quote'
+        elif kind == 49 and isinstance(file := row.get('file'), dict) and (name := _display(file.get('name'), 180)):
+            text, format_name, media_kind = f'[文件] {name}', 'file', 49
         elif kind != 1:
             text, format_name, is_file, notice = _card_summary(kind, card, metadata)
             if is_file:
@@ -510,6 +525,8 @@ class WeRC:
             event['timestamp'] = int(datetime.fromisoformat(p.get('observed_at', '')).timestamp())
         except (TypeError, ValueError, OverflowError, OSError):
             pass
+        if room and not outgoing and (kind == 1 or reference is not None):
+            event['_wercAtBot'] = _mentions_login_account(row.get('mentions'), me)
         if share_card:
             event['_wercShareTitle'] = title
         server_id, position = native_server_id(msg.get('native_message_id')), row.get('position')
@@ -547,9 +564,24 @@ class WeRC:
         rows = self.page(position - 1, 1, timeout=(1, 3))['data']
         return rows[0] if rows and self._native_location(rows[0]) == (key, position) else None
 
+    def _lookup_reference(self, key, before):
+        account, peer, server_id = key
+        try:
+            document = self.request('GET', 'messages/native/lookup',
+                                    params={'account_id': account, 'conversation': peer, 'server_id': server_id},
+                                    timeout=(1, 3)).json()
+        except WeRCError as e:
+            if e.status == 404 and e.upstream_code == 'NOT_FOUND':
+                return self._scan_reference(key, before)  # Legacy router has no lookup endpoint.
+            if e.status == 404 and e.upstream_code == 'MESSAGE_NOT_IN_OBSERVATIONS':
+                return None
+            raise
+        row = document.get('data') if isinstance(document, dict) else None
+        location = self._native_location(row)
+        return row if location and location[0] == key and location[1] < before else None
+
     def _scan_reference(self, key, before):
-        # WeRC exposes a cursor, not a server-ID filter. Look through the retained
-        # native observations up to the reply; an incomplete/ambiguous scan is a miss.
+        # Legacy compatibility: an incomplete or ambiguous scan is a miss.
         after, match = 0, None
         deadline = time.monotonic() + 4
         while after < before - 1 and time.monotonic() < deadline:
@@ -602,7 +634,7 @@ class WeRC:
                     return mid
                 row = self._exact_row(key, position)
             else:
-                row = self._scan_reference(key, before)
+                row = self._lookup_reference(key, before)
             record = self._record_from_row(row)
             if record is None:
                 return None

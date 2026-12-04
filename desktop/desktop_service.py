@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import threading
 import winreg
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 CORE = HERE.parent / 'bridge'
@@ -100,6 +102,19 @@ def make_handler(key, logon_startup):
             return True
 
         def do_GET(self):
+            if self.path.startswith('/weixin-file/'):
+                match = re.fullmatch(r'/weixin-file/([A-Za-z0-9_-]{32})', self.path)
+                result = state.werc_file_content(match[1]) if match else None
+                if result is None:
+                    self.send_error(404);return
+                name, body = result
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(name, safe=''))
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers(); self.wfile.write(body);return
             if not self.authorized() or not self.integration_allowed(): return
             if self.path in static:
                 mime, body = static[self.path];self.send_response(200)
@@ -256,6 +271,7 @@ def run():
         server = DesktopControlServer(('127.0.0.1', 0), handler)
         logging.getLogger('ob11-bridge').info('本机控制端口 %s 不可用，本次使用 %s', port, server.server_port)
     server.edit_lock=threading.Lock()
+    state.werc_file_port = server.server_port
     state._self_id_int=state._wxid_to_int(config.BOT_WXID or 'wechat_bot')
     exit_reason.install();exit_reason.set_phase('桌面控制台')
     def watch_owner():

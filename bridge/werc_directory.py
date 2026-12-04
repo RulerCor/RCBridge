@@ -9,7 +9,7 @@ import threading
 import requests
 
 import config
-from werc_adapter import WeRC, WeRCError
+from werc_adapter import WeRC, WeRCError, is_werc_group
 
 log = logging.getLogger('ob11-bridge')
 REFRESH_SECONDS = 120
@@ -40,7 +40,7 @@ def display_name(row):
 
 
 def directory_kind(category, username):
-    if category == 'group' and username.endswith('@chatroom'):
+    if category == 'group' and is_werc_group(username):
         return 'group'
     if category == 'friend' and not username.lower().startswith('gh_') and not username.endswith(('@chatroom', '@im.chatroom', '@openim')):
         return 'friend'
@@ -66,7 +66,7 @@ class ConversationDirectory:
         # import the legacy, unscoped chat_names.json or observed-contact cache.
         for account, names in _read_json(self.path.with_name('werc_group_names.json')).items():
             if account not in self._accounts and isinstance(names, dict):
-                groups = {u: name for u, v in names.items() if u.endswith('@chatroom')
+                groups = {u: name for u, v in names.items() if is_werc_group(u)
                           and (name := display_value(v, u))}
                 self._accounts[account] = {'groups': groups, 'directory': {}}
         self._writes = threading.Lock()
@@ -155,7 +155,7 @@ class ConversationDirectory:
         if not account or not isinstance(document, dict) or document.get('account_id') != account:
             raise ValueError('群名数据与当前 WeRC 授权账号不一致。')
         groups = document.get('data')
-        if not isinstance(groups, dict) or any(not isinstance(u, str) or not u.endswith('@chatroom') for u in groups):
+        if not isinstance(groups, dict) or any(not isinstance(u, str) or not is_werc_group(u) for u in groups):
             raise ValueError('WeRC 返回了无效的群名数据。')
         names = {u: name for u, value in groups.items() if (name := display_value(value, u))}
         if names:

@@ -15,9 +15,10 @@ import os
 import queue
 import re
 import sqlite3
+import tempfile
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime
 
 import requests
@@ -133,6 +134,11 @@ class WeFlowBridge:
         self.chat_histories = defaultdict(list)
         self.contact_map = {}
         self._sse_session = None
+        self._werc_incoming = queue.Queue(maxsize=128)
+        self._werc_delivery = queue.Queue(maxsize=16)
+        self._werc_workers_started = False
+        self._werc_mentions = OrderedDict()
+        self._werc_media_waiting = OrderedDict()
         self._roster_thread = None
         self._roster_thread_lock = threading.Lock()
         self._roster_prefetch_thread = None
@@ -193,6 +199,7 @@ class WeFlowBridge:
                 # 避免在 SSE 接收线程里同步翻页造成消息积压（实测每页 ~4s）。
                 "pending_quote_images": [],
                 "werc_quote": None,
+                "werc_account": data.get("_wercAccount"),
                 "timer": None,
                 "timer_version": 0,
                 "processing": False,
@@ -392,76 +399,172 @@ class WeFlowBridge:
         """
         return self.ignore_reason(data) is not None
 
-    def _forward_werc_single(self, data):
-        """Group observations and private replies stay independent of text batching."""
-        if self.stop_requested.is_set() or state.paused.is_set() or not state.running:
+    def start_werc_workers(self):
+        if self._werc_workers_started:
             return
-        peer = data['sessionId']
-        raw = data['content']
-        is_group = data['_roomEnvelope']
+        self._werc_workers_started = True
+        for name, work in (('werc-intake', self._werc_intake_worker), ('werc-delivery', self._werc_delivery_worker)):
+            threading.Thread(target=work, name=name, daemon=True).start()
+
+    def _werc_enqueue(self, backlog, item):
+        delayed = False
+        while not self.stop_requested.is_set():
+            try:
+                backlog.put(item, timeout=.25)
+                return True
+            except queue.Full:
+                if not delayed:
+                    log.warning('WeRC %s 队列已满，等待下游恢复；不会跳过这条消息',
+                                '入站' if backlog is self._werc_incoming else '投递')
+                    delayed = True
+        return False
+
+    def accept_werc(self, data, adapter):
+        return self._werc_enqueue(self._werc_incoming, (data, adapter))
+
+    def _werc_intake_worker(self):
+        while not self.stop_requested.is_set():
+            try:
+                data, adapter = self._werc_incoming.get(timeout=.25)
+            except queue.Empty:
+                continue
+            try:
+                if data['_roomEnvelope'] or data['_wercFormat'] not in ('text', 'image'):
+                    if not state.is_session_muted(data['sessionId']):
+                        self._forward_werc_single(data, adapter)
+                else:
+                    self.add_to_buffer(data)
+            except Exception:
+                log.exception('WeRC 消息无法转换（位置 %s）', data.get('_wercPosition', '?'))
+            finally:
+                self._werc_incoming.task_done()
+
+    def _werc_delivery_worker(self):
+        while not self.stop_requested.is_set():
+            try:
+                event = self._werc_delivery.get(timeout=.25)
+            except queue.Empty:
+                continue
+            try:
+                # Only the WebSocket write can be checked here, not whether the Bot processed it.
+                delayed = False
+                while not self.stop_requested.is_set():
+                    if state._ob_ws and push_event(event):
+                        break
+                    if not delayed:
+                        log.warning('WeRC 消息待投递：OneBot 尚未连接或写入失败，保留原消息 ID')
+                        delayed = True
+                    self.stop_requested.wait(.35)
+            finally:
+                self._werc_delivery.task_done()
+
+    def _werc_message_id(self, data):
+        key = data.get('_wercNativeKey')
+        if key:
+            try:
+                return state.werc_message_id(key, data['_wercPosition'])
+            except sqlite3.Error as e:
+                log.warning('WeRC 消息定位索引不可写（%s）', type(e).__name__)
+        return state.next_message_id()
+
+    @staticmethod
+    def _remember_werc_window(entries, key, value):
+        entries[key] = value
+        entries.move_to_end(key)
+        if len(entries) > 256:
+            entries.popitem(last=False)
+
+    def _forward_werc_single(self, data, adapter):
+        if self.stop_requested.is_set() or not state.running:
+            return
+        peer, raw, is_group = data['sessionId'], data['content'], data['_roomEnvelope']
         content = native_group_body(raw) if is_group and data['type'] == 1 else raw
         ref = data.get('_wercReference')
-        nicknames = sorted({nick for nick in config.BOT_NICKNAMES if nick}, key=len, reverse=True)
-        mention_text = data.get('_wercShareTitle', content)  # URL paths are not mentions.
-        at_bot = (re.search(r'(?<![\w@])@(?:' + '|'.join(map(re.escape, nicknames))
-                            + r')(?=$|[\s，。！？、,:：!?])', mention_text) if is_group and nicknames else None)
-        if is_group and state.group_reply_mode == 'mention' and at_bot is None and ref is None:
-            self._log_skip(data, '群消息未 @ 机器人或携带引用（mention 模式）')
-            return
-        if is_group and content.lstrip().startswith('/') and at_bot is None:
-            self._log_skip(data, '群指令未 @ 机器人')
-            return
         peer_id = state._wxid_to_int(peer)
         group_id = peer_id if is_group else 0
         user_id = werc_sender_id(data)
-        reply_id = None
-        if ref is not None and config.MESSAGE_SOURCE == 'werc':
-            reply_id = create_message_source().resolve_inbound_reference(data)
+        if data['_wercNotice']:
+            # Do not turn a payment, recall or system notification into human speech.
+            event = dict(post_type='notice', notice_type='rcbridge_wechat', sub_type=data['_wercNotice'],
+                         self_id=state._self_id_int, user_id=user_id if is_group else peer_id,
+                         time=data['timestamp'], message_id=self._werc_message_id(data),
+                         rcbridge_summary=content, rcbridge_wechat_type=data['type'])
+            if is_group:
+                event['group_id'] = group_id
+            self._werc_enqueue(self._werc_delivery, event)
+            return
+        nicknames = sorted({nick for nick in config.BOT_NICKNAMES if nick}, key=len, reverse=True)
+        # Only authored text can match a configured @ nickname; derived previews cannot.
+        at_bot = (re.search(r'(?<![\w@])@(?:' + '|'.join(map(re.escape, nicknames))
+                            + r')(?=$|[\s，。！？、,:：!?])', content)
+                  if is_group and nicknames and (data['type'] == 1 or ref is not None) else None)
+        member = data['senderWxid']
+        mention_key = (data['_wercAccount'], peer, member) if is_group and user_id and member else None
+        now = time.monotonic()
+        media = data.get('_wercMedia')
+        can_follow_mention = (mention_key and media and mention_key in self._werc_mentions
+                              and now - self._werc_mentions[mention_key] <= config.IMAGE_AFTER_MENTION_WINDOW)
+        if is_group and state.group_reply_mode == 'mention' and at_bot is None and ref is None and not can_follow_mention:
+            if media and mention_key:
+                waiting = self._werc_media_waiting.get(mention_key, ())
+                self._remember_werc_window(self._werc_media_waiting, mention_key, [*waiting[-2:], (now, data)])
+            self._log_skip(data, '群消息未 @ 机器人或携带引用（mention 模式）')
+            return
+        if is_group and data['type'] == 1 and content.lstrip().startswith('/') and at_bot is None:
+            self._log_skip(data, '群指令未 @ 机器人')
+            return
+        reply_id = adapter.resolve_inbound_reference(data) if ref is not None else None
         segments = []
         if reply_id is not None:
             segments.append({'type': 'reply', 'data': {'id': str(reply_id)}})
         text = content
+        waiting = []
         if at_bot is not None:
             segments.append({'type': 'at', 'data': {'qq': str(state._self_id_int)}})
-            if '_wercShareTitle' not in data and not content[:at_bot.start()].strip():
+            if not content[:at_bot.start()].strip():
                 text = content[at_bot.end():].lstrip()
-        if data.get('type') == 3:
-            image = self._fetch_image_base64(data)
-            if image:
-                segments.append({'type': 'image', 'data': {'file': f'base64://{image}'}})
-                text = ''
+            if mention_key:
+                self._remember_werc_window(self._werc_mentions, mention_key, now)
+                waiting = [item for ts, item in self._werc_media_waiting.pop(mention_key, ())
+                           if now - ts <= config.IMAGE_MENTION_WINDOW]
+        if media:
+            segment = adapter.quoted_media(media, config.IMAGE_MAX_BYTES, live=True)
+            if segment:
+                segments.append(segment)
+                if segment['type'] != 'file':
+                    text = ''
+        if not text and ref is not None and reply_id is None:
+            text = '[引用回复]'
         if text:
-            # Keep protected legacy control commands on Mon3trBot's admin-checked
-            # path instead of exposing a new bare command to AstrBot's router.
+            # Keep protected control commands on Mon3trBot's existing admin-checked path.
             if is_group and re.fullmatch(r'/(?:reset|new|sid)(?:\s|$).*', text.lstrip(), re.S):
                 text = '未标识群成员在群未知中说：' + text
             segments.append({'type': 'text', 'data': {'text': text}})
-        if self.stop_requested.is_set() or state.paused.is_set() or not state.running:
+        for item in waiting:
+            inline_budget = max(0, 12 * 1024**2 - sum(len(seg['data'].get('file', '')) for seg in segments))
+            segment = adapter.quoted_media(item['_wercMedia'], min(config.IMAGE_MAX_BYTES, inline_budget * 3 // 4), live=True)
+            segments.append(segment or {'type': 'text', 'data': {'text': item['content']}})
+        if self.stop_requested.is_set() or not state.running:
             return
-        group_name = data.get('groupName') or peer if is_group else ''
+        group_name = (data.get('groupName') or peer) if is_group else ''
         sender = data['senderName']
         event = make_message_event(data['sessionType'], user_id, segments,
                                    group_id=group_id, group_name=group_name, nickname=sender)
-        key, position = data.get('_wercNativeKey'), data.get('_wercPosition')
-        try:
-            mid = state.werc_message_id(key, position) if key else state.next_message_id()
-        except sqlite3.Error as e:
-            log.warning('WeRC 消息定位索引不可写（%s）', type(e).__name__)
-            mid = state.next_message_id()
-        event.update(message_id=mid, raw_message=raw, rcbridge_single_message=True, time=data['timestamp'])
+        key = data.get('_wercNativeKey')
+        mid = self._werc_message_id(data)
+        event.update(message_id=mid, raw_message=raw, rcbridge_single_message=True, time=data['timestamp'],
+                     rcbridge_format=data['_wercFormat'])
         preview = ref['preview'] if ref is not None and reply_id is None else None
         if preview:
             event['rcbridge_quote_preview'] = preview
-        # Keep a locator rather than large base64 attachments in the message cache.
-        saved_segments = [seg for seg in segments if seg['type'] != 'image']
-        native_media = (3, position) if data['type'] == 3 and key else None
-        if data['type'] == 3 and not text:
+        # Store locators, not media bytes or expiring capability URLs, in get_msg's cache.
+        saved_segments = [seg for seg in segments if seg['type'] not in ('image', 'record', 'video', 'file')]
+        if media and not text:
             saved_segments.append({'type': 'text', 'data': {'text': content}})
         contact = group_name if is_group else sender
         if not is_group:
             state.remember_person(peer, sender)
         elif user_id:
-            member = data['senderWxid']
             state.remember_person(member, sender if sender != member else '')
             state.set_member_name(user_id, sender)
             state.add_group_member(group_id, user_id, sender)
@@ -469,14 +572,14 @@ class WeFlowBridge:
         state.set_session_id(peer_id, peer)
         state.remember_message(mid, sender, raw, contact, user_id=user_id, group_id=group_id,
                                is_group=is_group, werc_quote=data.get('_wercQuote'),
-                               native_key=key, segments=saved_segments, native_media=native_media,
+                               native_key=key, segments=saved_segments, native_media=media if key else None,
                                ts=data['timestamp'], quote_preview=preview)
-        if not push_event(event):
-            log.warning('无法推送 WeRC 消息：OneBot 未连接或发送失败')
+        self._werc_enqueue(self._werc_delivery, event)
 
     def add_to_buffer(self, data):
         """将消息加入缓冲区，等待合并后统一推送给 AstrBot。"""
-        if state.paused.is_set() or not state.running:
+        werc = bool(data.get('_wercAccount'))
+        if (state.paused.is_set() and not werc) or not state.running:
             return
         content = data.get("content", "")
         source_name = data.get("sourceName", "") or data.get("talkerName", "") or "未知"
@@ -492,14 +595,6 @@ class WeFlowBridge:
             self._log_skip(data, "该会话已在面板关闭回复")
             return
 
-        if data.get('_roomEnvelope') or '_wercReference' in data:
-            if data.get('type') == 3:
-                # A media download must not stall receipt of a later @ or reply.
-                threading.Thread(target=self._forward_werc_single, args=(data,), daemon=True).start()
-            else:
-                self._forward_werc_single(data)
-            return
-
         # 群里有人 @ 机器人 → 按 (群, 发送者) 记录时刻（供图片「同一次请求」判断）
         mentioned = is_group and any(f"@{n}" in content for n in config.BOT_NICKNAMES)
         if mentioned:
@@ -511,7 +606,7 @@ class WeFlowBridge:
         #   ② 没开（默认）→ 图片原样投递，作为标准 OneBot image 段交给 AstrBot，
         #      AstrBot 自己决定怎么理解（配了图片转述模型就用它，留空则主模型直看）
         is_share_card = "_wercShareTitle" in data
-        if content == "[图片]" and not is_share_card:
+        if content == "[图片]" and not is_share_card and (not werc or data["type"] == 3):
             if (is_group and state.group_reply_mode == "mention"
                     and not state.recent_group_mention(session_id_data, sender_in_group,
                                                        config.IMAGE_AFTER_MENTION_WINDOW)):
@@ -520,7 +615,7 @@ class WeFlowBridge:
                 self._log_skip(data, "群图片已暂存（同一人 @ 后才会读取）")
                 return
 
-            if config.IMAGE_CAPTION_ENABLED:
+            if config.IMAGE_CAPTION_ENABLED and not werc:
                 # talkerId 覆写成本人文本所用的 buffer_key，图片才会和 @ 并成同一条推送
                 base_name = (self._resolve_group_name(session_id_data, group_name_raw, source_name)
                              if is_group else "")
@@ -538,7 +633,7 @@ class WeFlowBridge:
         # 用 wx_msg_parser 把 XML 归一化成「人话」再进缓冲 ——
         # 改动前这里会把链接/文件/合并转发的整坨 XML 当文本喂给模型，
         # 而表情/语音则在 ignore_reason() 里被整条丢弃（bot 完全无感）。
-        if config.PARSE_RICH_MESSAGES and not is_share_card:
+        if config.PARSE_RICH_MESSAGES and not is_share_card and not werc:
             parsed = wx_msg_parser.parse_content(content, config.BOT_NICKNAMES)
             if parsed.kind != wx_msg_parser.KIND_TEXT:
                 self._handle_rich_message(
@@ -552,7 +647,7 @@ class WeFlowBridge:
         # 群聊指令（/sid 等）也必须 @ 机器人才放行：避免同一个群里多个机器人
         # 对同一条 "/help" 抢答。@ 了之后仍走无外壳透传（见 process_sender）。
         now = time.time()
-        if state.was_sent_recently(content):
+        if not werc and state.was_sent_recently(content):
             log.info(f"⏭️ 自回复去重跳过: {content[:30]}")
             return
 
@@ -826,6 +921,8 @@ class WeFlowBridge:
                 entry["timer"].cancel()
                 entry["timer"] = None
 
+        if entry.get('werc_account') and self.stop_requested.is_set():
+            return
         contact = entry.get("contact", sender_id)
         is_group = entry.get("is_group", False)
         combined = "\n".join(msgs)
@@ -836,11 +933,36 @@ class WeFlowBridge:
         # 图片格式用 base64:// —— 与 AstrBot 自身发送图片时一致，不依赖文件路径可达性。
         image_segments = []
         for img_data in pending_images:
-            b64 = self._fetch_image_base64(img_data)
-            if b64:
-                image_segments.append({"type": "image", "data": {"file": f"base64://{b64}"}})
+            if entry.get('werc_account'):
+                remaining = max(0, 12 * 1024**2 - sum(len(seg['data'].get('file', '')) for seg in image_segments))
+                media = img_data.get('_wercMedia')
+                source = self.sender if getattr(self.sender, 'name', '') == 'werc' else create_message_source()
+                segment = source.quoted_media(media, min(config.IMAGE_MAX_BYTES, remaining * 3 // 4), live=True) if media else None
+                if segment and config.IMAGE_CAPTION_ENABLED:
+                    # Preserve the existing opt-in private image description; on failure keep the original.
+                    path = None
+                    try:
+                        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as output:
+                            path = output.name
+                            output.write(base64.b64decode(segment['data']['file'][9:]))
+                        if caption := caption_image_via_ollama(path):
+                            segment = {'type': 'text', 'data': {'text': f'[图片: {caption}]'}}
+                    except Exception as exc:
+                        log.warning('WeRC 图片描述失败，保留原图（%s）', type(exc).__name__)
+                    finally:
+                        if path:
+                            try:
+                                os.unlink(path)
+                            except OSError:
+                                log.warning('WeRC 图片描述临时文件未能删除')
+                image_segments.append(segment or {'type': 'text', 'data': {'text': '[图片]'}})
+            else:
+                b64 = self._fetch_image_base64(img_data)
+                if b64:
+                    image_segments.append({"type": "image", "data": {"file": f"base64://{b64}"}})
         if pending_images:
-            log.info(f"🖼️ 图片 {len(image_segments)}/{len(pending_images)} 张就绪 [{contact}]")
+            ready_images = sum(seg['type'] == 'image' for seg in image_segments)
+            log.info(f"🖼️ 图片 {ready_images}/{len(pending_images)} 张就绪 [{contact}]")
 
         # 表情包：在 _handle_rich_message 里已下载好（直链有时效，必须即时下），
         # 这里直接把现成的 image 段接在图片后面。
@@ -855,6 +977,8 @@ class WeFlowBridge:
             if seg:
                 image_segments.append(seg)
 
+        if entry.get('werc_account') and self.stop_requested.is_set():
+            return
         log.info(f"推送 {len(msgs)} 条消息"
                  + (f" + {len(image_segments)} 张图片" if image_segments else "")
                  + f" [{'群' if is_group else '私'}|{contact}]")
@@ -983,7 +1107,9 @@ class WeFlowBridge:
             werc_quote=werc_quote,
         )
 
-        if push_event(event):
+        if entry.get('werc_account'):
+            self._werc_enqueue(self._werc_delivery, event)
+        elif push_event(event):
             log.info(f"✅ 已推送至 AstrBot [{contact}]")
         else:
             log.warning(f"⚠️ 无 AstrBot 客户端在线 [{contact}]")

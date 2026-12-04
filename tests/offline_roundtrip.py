@@ -13,7 +13,7 @@ from test_werc import GIF_B64, GIF_BYTES, _wxid_to_int, quoted, row
 def run(bundle):
     key=uuid.uuid4().hex; result=queue.Queue(); connected=threading.Event(); sent=[]
     allow_inbound = threading.Event(); later = threading.Event(); finished = threading.Event()
-    receive_images = threading.Event(); group_turns = threading.Event(); image_calls = []
+    receive_images = threading.Event(); group_turns = threading.Event(); rich_turns = threading.Event(); image_calls = []
     png_b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN0kAAAAASUVORK5CYII='
     image_errors = {
         12: (422, 'RECEIVED_MEDIA_INVALID', False),
@@ -47,6 +47,9 @@ def run(bundle):
         ))
 
     native_reply(23, 22, 'follow up question')
+    originals[23]['quote'] = {'reply_text': 'follow up question', 'target': {
+        'conversation': 'other@chatroom', 'server_id': originals[22]['payload']['message']['native_message_id'],
+        'message_type': 1, 'text': 'previous bot answer'}}
     native_reply(24, None, 'question with an unknown reference')
     originals[25]['payload']['message']['text'] = '@Mon3tr\u2005/reset'
     share_url = 'https://example.test/article/@Mon3tr?a=1&b=%2F#section'
@@ -70,6 +73,24 @@ def run(bundle):
         native_reply(pos, target, title)
         originals[pos]['card'] = dict(kind='quote', text=title, author='Mon3tr', quoted_type=1,
                                       quoted_text='the same preview is not proof')
+    for pos, typ in [(35, 34), (36, 43), (37, 47), (38, 49), (39, 42), (40, 48), (41, 49), (42, 10002), (43, 1), (44, 62)]:
+        originals[pos] = row('enterprise@im.chatroom' if pos != 43 else 'friend', type_=typ, position=pos)
+        if typ != 1:
+            originals[pos]['payload']['message'].update(text='', metadata='<msg>hidden native metadata</msg>')
+    originals[38]['payload']['message']['metadata'] = '<msg><appmsg><type>6</type><title>示例.txt</title></appmsg></msg>'
+    originals[39]['card'] = {'kind': 'contact', 'nickname': 'Example contact', 'username': 'not-for-display'}
+    originals[40]['card'] = {'kind': 'location', 'label': 'Example place', 'latitude': '1.1', 'longitude': '2.2'}
+    originals[41]['card'] = {'kind': 'forward', 'title': 'Merged', 'entries': [{'author': 'Alice', 'text': 'Nested hello'}]}
+    originals[42]['card'] = {'kind': 'record', 'detail': {'kind': 'revoke', 'text': 'not-a-chat-message'}}
+    originals[43]['payload']['message']['text'] = '可以发一下邀请链接吗？'
+    voice_bytes = b'RIFF-synthetic-voice'
+    video_bytes = b'synthetic-mp4-fixture'
+    file_bytes = b'synthetic-file-fixture'
+    rich_media = {'/api/v1/messages/native/35/voice': ('audio/wav', voice_bytes),
+                  '/api/v1/messages/native/36/video': ('video/mp4', video_bytes),
+                  '/api/v1/messages/native/37/emoticon': ('image/gif', GIF_BYTES),
+                  '/api/v1/messages/native/38/file': ('application/octet-stream', file_bytes)}
+    rich_downloaded = set()
     group_response = {'account_id':'test-account', 'data':{'sample@chatroom':'Synced title','directory-only@chatroom':'Directory only'}}
     friend_response = {'account_id':'test-account','data_mode':'local_friend_directory','data':[
         {'username':'friend','nickname':'Test friend','remark':'Test remark'},
@@ -108,10 +129,26 @@ def run(bundle):
                     emit(12, 12, 13, 13, 14, 15, 16, 17, 18)
                 if group_turns.wait(12):
                     emit(19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34)
+                if rich_turns.wait(12):
+                    emit(*range(35, 45))
                 # Keep the stream open until after the requests, so it never replays.
                 finished.wait(12)
                 return
-            if urlsplit(self.path).path == '/api/v1/messages/native/16/image':
+            media_path = urlsplit(self.path).path
+            if media_path in rich_media:
+                assert parse_qs(urlsplit(self.path).query) == {'account_id': ['test-account']}
+                if not media_path.endswith('/voice') and media_path not in rich_downloaded:
+                    code = 'ASSET_NOT_FOUND' if media_path.endswith('/video') else 'RECEIVED_MEDIA_NOT_FOUND'
+                    self.reply({'error': {'code': code}}, 404)
+                    return
+                mime, body = rich_media[media_path]
+                self.send_response(200)
+                self.send_header('Content-Type', mime)
+                if media_path.endswith('/file'):
+                    self.send_header('Content-Disposition', "attachment; filename*=UTF-8''%E7%A4%BA%E4%BE%8B.txt")
+                self.end_headers(); self.wfile.write(body)
+                return
+            if media_path == '/api/v1/messages/native/16/image':
                 assert parse_qs(urlsplit(self.path).query) == {'account_id': ['test-account']}
                 image_calls.append(('GET', 16))
                 self.send_response(200); self.send_header('Content-Type', 'image/png'); self.end_headers()
@@ -131,8 +168,14 @@ def run(bundle):
             elif self.path == '/api/v1/contacts/directory?account_id=test-account' and directory_enabled:self.reply(categorized)
             else:self.send_error(404)
         def do_POST(self):
-            raw = self.rfile.read(int(self.headers['Content-Length']))
+            raw = self.rfile.read(int(self.headers.get('Content-Length', 0)))
             path = urlsplit(self.path).path
+            if path in rich_media:
+                assert not path.endswith('/voice') and path not in rich_downloaded
+                assert parse_qs(urlsplit(self.path).query) == {'account_id': ['test-account']}
+                rich_downloaded.add(path)
+                self.reply({'data': {'id': 'fixture'}}, 201)
+                return
             if path.startswith('/api/v1/messages/native/') and path.endswith('/image'):
                 pos = int(path.split('/')[-2])
                 assert self.headers['Authorization'] == 'Bearer demo'
@@ -374,6 +417,37 @@ def run(bundle):
             e = private_replies['private cross-room miss']
             assert e['message'] == [{'type':'text','data':{'text':'private cross-room miss'}}], e
             assert e['rcbridge_quote_preview'] == 'the same preview is not proof'
+            for action in ('send_group_forward_msg', 'send_private_forward_msg', 'delete_msg'):
+                assert call(action)['status'] == 'failed'
+            rich_turns.set()
+            by_format = {}
+            notice = private_text = None
+            while len(by_format) < 8 or notice is None or private_text is None:
+                event = read()
+                if event.get('notice_type') == 'rcbridge_wechat':
+                    notice = event
+                elif event.get('rcbridge_format'):
+                    assert event['message_type'] == 'group' and event['group_id'] == _wxid_to_int('enterprise@im.chatroom')
+                    by_format[event['rcbridge_format']] = event
+                elif event.get('raw_message') == '可以发一下邀请链接吗？':
+                    private_text = event
+            for kind, seg, data in [('voice', 'record', voice_bytes), ('video', 'video', video_bytes), ('emoticon', 'image', GIF_BYTES)]:
+                assert by_format[kind]['message'] == [{'type': seg, 'data': {'file': 'base64://' + base64.b64encode(data).decode()}}]
+            file = next(s['data'] for s in by_format['file']['message'] if s['type'] == 'file')
+            assert file['name'] == '示例.txt'
+            assert urlsplit(file['url']).hostname == '127.0.0.1'
+            client = build_opener(ProxyHandler({}))
+            with client.open(file['url'], timeout=4) as download:
+                assert download.read() == file_bytes and download.headers['Content-Type'] == 'application/octet-stream'
+            try: client.open(file['url'].rsplit('/', 1)[0] + '/' + 'x' * 32, timeout=4)
+            except HTTPError as e: assert e.code == 404
+            else: raise AssertionError('Unissued attachment capability was accepted')
+            assert by_format['contact']['raw_message'] == '[名片] Example contact'
+            assert by_format['location']['raw_message'] == '[位置] Example place'
+            assert 'Alice：Nested hello' in by_format['forward']['raw_message']
+            assert '[微信短视频' in by_format['short_video']['raw_message']
+            assert notice['post_type'] == 'notice' and notice['sub_type'] == 'revoke'
+            assert notice['rcbridge_summary'] == '[撤回]' and 'message' not in notice
             result.put(True)
         except Exception as e:result.put(e)
         finally: finished.set()
@@ -473,10 +547,11 @@ def run(bundle):
                 assert f'HTTP {status}' in logs[0] and f'retryable={str(retryable).lower()}' in logs[0], logs
                 assert '未自动重试' in logs[0], logs
             assert 'do not log payload' not in dashboard
-            print('PASS: exact group-message boundaries and quote anchoring, directory, cold-start routing, share cards, GIF and media errors')
+            print('PASS: text, exact quotes, group IDs, structured cards, local file capability, media and notice projections, unsupported actions and send receipts')
         finally:
             receive_images.set()
             group_turns.set()
+            rich_turns.set()
             finished.set()
             proc.stdin.close()
             try:

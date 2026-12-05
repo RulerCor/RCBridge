@@ -266,7 +266,7 @@ def next_message_id() -> int:
 def remember_message(mid: int, sender: str, content: str, contact: str,
                      user_id=None, group_id=None, is_group: bool = False, werc_quote=None,
                      native_key=None, segments=None, native_media=None, ts=None,
-                     quote_preview=None) -> None:
+                     quote_preview=None, native_position=None, native_type=None) -> None:
     """记录一条已推送消息，供后续 reply 段 / get_msg 回查。"""
     with _msg_lock:
         _msg_store[int(mid)] = {
@@ -278,6 +278,8 @@ def remember_message(mid: int, sender: str, content: str, contact: str,
             "is_group": bool(is_group),
             "werc_quote": werc_quote,
             "native_key": native_key,
+            "native_position": native_position,
+            "native_type": native_type,
             "segments": segments,
             "ts": ts or _time.time(),
             "native_media": native_media,
@@ -310,6 +312,10 @@ def werc_locator(account, *, mid=None, key=None):
         if key is not None and key[0] == account:
             rows = db.execute('SELECT mid, account, peer, server_id, position FROM locations '
                               'WHERE account=? AND peer=? AND server_id=? LIMIT 2', key).fetchall()
+        elif mid is not None and account is None:
+            # The OneBot ID is globally unique. The send path checks scope before using this locator.
+            rows = db.execute('SELECT mid, account, peer, server_id, position FROM locations '
+                              'WHERE mid=?', (mid,)).fetchall()
         elif mid is not None:
             rows = db.execute('SELECT mid, account, peer, server_id, position FROM locations '
                               'WHERE account=? AND mid=?', (account, mid)).fetchall()

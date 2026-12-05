@@ -6,8 +6,9 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
 from websockets.sync.server import serve
-from test_werc import GIF_B64, GIF_BYTES, _wxid_to_int, quoted, row
+from test_werc import GIF_B64, GIF_BYTES, _wxid_to_int, bridge_state, quoted, row
 
 
 def run(bundle):
@@ -23,7 +24,8 @@ def run(bundle):
     }
     history = [row('known-private', position=2), row('sample@chatroom', type_=43, position=7)]
     originals = {pos: row(peer, position=pos) for pos, peer in
-                 [(8, 'friend'), (9, 'other@chatroom'), (10, 'friend'), (11, 'friend')]}
+                 [(6, 'sample@chatroom'), (8, 'friend'), (9, 'other@chatroom'), (10, 'friend'), (11, 'friend')]}
+    history.insert(1, originals[6])
     assert originals[8]['payload']['message']['text'] == originals[11]['payload']['message']['text']
     originals.update({pos: row('friend', type_=3, position=pos) for pos in range(12, 17)})
     originals[17] = row('friend', position=17)
@@ -234,7 +236,10 @@ def run(bundle):
                 assert body['account_id'] == original['account_id']
                 assert m['username'] == original['target_id']
                 assert m['server_id'] == original['message']['native_message_id']
-                status = 'unknown' if m['text'] == 'uncertain' else 'server_accepted'
+                if m['text'] == 'reject request':
+                    self.reply({'error': {'code': 'QUOTE_SOURCE_INVALID'}}, 422)
+                    return
+                status = {'uncertain': 'unknown', 'reject outbox': 'rejected'}.get(m['text'], 'server_accepted')
                 self.reply({'data':{'state':status,'metadata':{'id':'test-quote'}}})
             else:
                 assert path == '/api/v1/messages/send-text'
@@ -400,13 +405,26 @@ def run(bundle):
                 assert send_result['status'] == 'ok' and send_result['data']['receipts'][0]['kind'] == 'quote', send_result
                 assert sent[-1][1]['message']['position'] == pos
                 assert sent[-1][1]['message']['server_id'] == originals[pos]['payload']['message']['native_message_id']
-            # Type 49 has a real OneBot ID but WeRC cannot natively quote this source.
-            for mid in (followup['message_id'], 123456):
+            # This ID came from before startup and was never in this process's message cache.
+            send_result = call('send_group_msg', {'group_id':_wxid_to_int('sample@chatroom'), 'message':quoted(historical_mid)})
+            assert send_result['status'] == 'ok' and send_result['data']['receipts'][0]['kind'] == 'quote', send_result
+            assert sent[-1][1]['message']['position'] == 6
+            for mid, reason in ((followup['message_id'], 'source_type_unsupported'),
+                                (123456, 'reply_target_miss'), (historical_mid, 'source_scope_mismatch')):
                 send_result = call('send_group_msg', {'group_id':group['group_id'], 'message':quoted(mid, 'unquoted group reply')})
                 assert send_result['status'] == 'async' and send_result['data']['quote'] == 'omitted', send_result
+                assert send_result['data']['quote_reason'] == reason, send_result
                 assert sent[-1][0] == '/api/v1/messages/send-text' and sent[-1][1]['text'] == 'unquoted group reply'
+            for body, reason in (('reject request', 'quote_upstream_rejected'), ('reject outbox', 'quote_outbox_rejected')):
+                before_send = len(sent)
+                response = call('send_group_msg', {'group_id':group['group_id'], 'message':quoted(first['message_id'], body)})
+                assert response['status'] == 'failed' and response['data']['error']['quote_reason'] == reason, response
+                assert len(sent) == before_send + 1 and sent[-1][0] == '/api/v1/messages/send/quote', sent[before_send:]
+                if body == 'reject request':
+                    assert response['data']['error']['werc_code'] == 'QUOTE_SOURCE_INVALID', response
             send_result = call('send_group_msg', {'group_id':group['group_id'], 'message':quoted(first['message_id'], 'uncertain')})
-            assert send_result['data']['error'] == {'phase': 'outbox', 'code': 'outbox_unknown'}, send_result
+            assert send_result['data']['error'] == {'phase': 'outbox', 'code': 'outbox_unknown',
+                                                    'quote_reason': 'quote_send_unconfirmed'}, send_result
             while len(private_replies) < 5:
                 read()
             expected = {
@@ -470,6 +488,10 @@ def run(bundle):
     with ThreadingHTTPServer(('127.0.0.1',0),Fake) as w, serve(bot,'127.0.0.1',0) as ws, tempfile.TemporaryDirectory() as tmp:
         for server in (w,ws):threading.Thread(target=server.serve_forever,daemon=True).start()
         cfg=json.loads((bundle/'app/bridge/config.example.json').read_text('utf8'));cfg.update(web_port=0,werc_account_id='test-account',werc_token='demo',werc_base_url=f'http://127.0.0.1:{w.server_port}/api/v1',message_source='werc',send_method='werc',buffer_seconds=0.1,onebot_token="mock-onebot",onebot_ws_url=f'ws://127.0.0.1:{ws.socket.getsockname()[1]}/ws',bot_nicknames=['Mon3tr'],bot_wxid='',astrbot_config_file='');(Path(tmp)/'config.json').write_text(json.dumps(cfg),'utf8')
+        with patch.multiple(bridge_state, _msg_id_path=Path(tmp)/'data'/'onebot_message_id',
+                            _msg_id_seq=bridge_state._MSG_ID_START, _msg_id_limit=bridge_state._MSG_ID_START):
+            message = originals[6]['payload']['message']
+            historical_mid = bridge_state.werc_message_id(('test-account', 'sample@chatroom', message['native_message_id']), 6)
         proc=subprocess.Popen([str(bundle/'python/python.exe'),'-I','-B','-X','utf8',str(bundle/'app/desktop/desktop_service.py')],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=dict(os.environ,RCBRIDGE_SESSION=key,RCBRIDGE_HOME=tmp),text=True,encoding='utf8')
         try:
             line=proc.stdout.readline();assert line.startswith('RCBRIDGE_READY'),line
@@ -551,7 +573,7 @@ def run(bundle):
             if isinstance(out,Exception):raise out
             text, quote = '/api/v1/messages/send-text', '/api/v1/messages/send/quote'
             upload_gif, send_gif = '/api/v1/media/emoticons', '/api/v1/messages/send-emoticon'
-            expected = [text]*4 + ['/api/v1/media/images'] + [upload_gif, send_gif]*2 + [upload_gif] + [quote]*3 + [text] + [quote]*2 + [text]*2 + [quote]
+            expected = [text]*4 + ['/api/v1/media/images'] + [upload_gif, send_gif]*2 + [upload_gif] + [quote]*3 + [text] + [quote]*3 + [text]*3 + [quote]*3
             assert [path for path, _ in sent] == expected, sent
             assert any(path == text and body.get('username') == 'friend' and body.get('text') == 'offline reply' for path, body in sent)
             assert image_calls == [('POST', i) for i in range(12, 17)] + [('GET', 16)] * 2, image_calls

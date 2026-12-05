@@ -460,9 +460,10 @@ class WeFlowBridge:
 
     def _werc_message_id(self, data):
         key = data.get('_wercNativeKey')
-        if key:
+        position = data.get('_wercPosition')
+        if key and position:
             try:
-                return state.werc_message_id(key, data['_wercPosition'])
+                return state.werc_message_id(key, position)
             except sqlite3.Error as e:
                 log.warning('WeRC 消息定位索引不可写（%s）', type(e).__name__)
         return state.next_message_id()
@@ -575,7 +576,8 @@ class WeFlowBridge:
         state.remember_message(mid, sender, raw, contact, user_id=user_id, group_id=group_id,
                                is_group=is_group, werc_quote=data.get('_wercQuote'),
                                native_key=key, segments=saved_segments, native_media=media if key else None,
-                               ts=data['timestamp'], quote_preview=preview)
+                               ts=data['timestamp'], quote_preview=preview,
+                               native_position=data.get('_wercPosition'), native_type=data['type'])
         self._werc_enqueue(self._werc_delivery, event)
 
     def add_to_buffer(self, data):

@@ -5,10 +5,11 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from test_werc import row
+from test_werc import quoted, row
 import config
 import state
 from ob_protocol import _api_get_msg
@@ -54,6 +55,12 @@ class InboundQuote(unittest.TestCase):
         self.assertEqual(event['content'], 'current body')
         self.assertEqual(event['_wercReference']['preview'], 'preview only')
         return self.w.resolve_inbound_reference(event)
+
+    def send_group_reply(self, peer, mid, chain=None):
+        self.w._remember_sessions((peer,))
+        return self.w.send_onebot('send_group_msg', {
+            'group_id': state._wxid_to_int(peer), 'message': quoted(mid) if chain is None else chain,
+        }, state, SimpleNamespace(MENTION_AS_TEXT=True, ASTRBOT_ATTACHMENTS=''))
 
     def test_native_lookup_is_used_without_scanning_and_keeps_full_id(self):
         source = row(position=2, server_id='18446744073709551615')
@@ -123,6 +130,68 @@ assert state.next_message_id() > int(sys.argv[1])
         state._msg_store.clear()
         self.assertEqual(_api_get_msg({'message_id': mid}), {})
         self.assertIsNone(self.resolve('friend', 702, '9007199254740993'))
+
+    def test_group_reply_reuses_restored_inbound_quote_target(self):
+        peer = 'sample@chatroom'
+        original = row(peer, position=2, server_id='18446744073709551615')
+        ticket = Mock(**{'json.return_value': {'data': {'state': 'queued'}}})
+        lookup = Mock(**{'json.return_value': {'data': original}})
+        self.lookup.side_effect = [lookup, ticket]
+        mid = self.resolve(peer, 3, '18446744073709551615')
+        self.assertEqual(state.get_message(mid)['native_position'], 2)
+        result = self.send_group_reply(peer, mid)
+        self.assertEqual(result['data']['receipts'][0]['kind'], 'quote')
+        message = self.lookup.call_args.kwargs['json']['message']
+        self.assertEqual((message['position'], message['server_id']), (2, '18446744073709551615'))
+        self.assertEqual(self.reads, [])
+
+    def test_group_reply_recovers_position_via_exact_server_id(self):
+        peer = 'sample@chatroom'
+        source = row(peer, position=5, server_id='9007199254740995')
+        event = self.w.event({k: v for k, v in source.items() if k != 'position'}, lambda _: '')
+        self.assertNotIn('_wercQuote', event)
+        mid = state.next_message_id()
+        state.remember_message(mid, 'sender', 'hello', peer, is_group=True, native_key=event['_wercNativeKey'])
+        ticket = Mock(**{'json.return_value': {'data': {'state': 'queued'}}})
+        wrong_account = row(peer, position=5, server_id='9007199254740995')
+        wrong_account['payload']['account_id'] = 'other-account'
+        for observation, reason in ((source, None), (wrong_account, 'source_scope_mismatch'),
+                                    (row(peer, server_id='77'), 'source_identity_unconfirmed'),
+                                    (None, 'source_identity_unconfirmed')):
+            with self.subTest(reason=reason):
+                lookup = Mock(**{'json.return_value': {'data': observation}})
+                self.lookup.reset_mock()
+                self.lookup.side_effect = [lookup, ticket]
+                result = self.send_group_reply(peer, mid)
+                self.assertEqual(self.lookup.call_args_list[0].kwargs['params'], {
+                    'account_id': 'test-account', 'conversation': peer, 'server_id': '9007199254740995',
+                })
+                actual = self.lookup.call_args
+                if reason:
+                    self.assertEqual(result['data']['quote_reason'], reason)
+                    self.assertEqual(actual.args, ('POST', 'messages/send-text'))
+                else:
+                    self.assertEqual(actual.args, ('POST', 'messages/send/quote'))
+                    self.assertEqual(actual.kwargs['json']['message']['position'], 5)
+        self.assertEqual(self.reads, [])
+
+    def test_group_reply_diagnoses_missing_identity_and_unsupported_body(self):
+        peer = 'sample@chatroom'
+        mid = state.next_message_id()
+        state.remember_message(mid, 'sender', 'same text', peer, is_group=True, native_type=1, native_position=5)
+        self.lookup.side_effect = None
+        self.lookup.return_value = Mock(**{'json.return_value': {'data': {'state': 'queued'}}})
+        with self.assertLogs('ob11-bridge', 'INFO') as log:
+            result = self.send_group_reply(peer, mid)
+        self.assertEqual(result['data']['quote_reason'], 'native_identifier_missing')
+        self.assertIn('omitted/native_identifier_missing', log.output[0])
+        self.lookup.assert_called_once()
+        self.lookup.reset_mock()
+        with self.assertLogs('ob11-bridge', 'WARNING') as log:
+            result = self.send_group_reply(peer, mid, quoted(mid)[:1])
+        self.assertEqual(result['data']['error']['quote_reason'], 'reply_body_unsupported')
+        self.assertIn('reply_body_unsupported', log.output[0])
+        self.lookup.assert_not_called()
 
     def test_account_peer_position_and_ambiguity_never_guess(self):
         wrong_account = row(position=1, server_id='81')

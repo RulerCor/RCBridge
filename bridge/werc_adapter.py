@@ -530,17 +530,17 @@ class WeRC:
         if share_card:
             event['_wercShareTitle'] = title
         server_id, position = native_server_id(msg.get('native_message_id')), row.get('position')
+        if server_id:
+            event['_wercNativeKey'] = (self.account, peer, server_id)
         if type(position) is int and position > 0:
             event['_wercPosition'] = position
             if media_kind:
                 event['_wercMedia'] = (media_kind, position)
             if kind == 3:
                 event['_alphaMediaUrl'] = f'werc-image:{position}'
-            if server_id:
-                event['_wercNativeKey'] = (self.account, peer, server_id)
-                if kind == 1 and not outgoing:
-                    event['_wercQuote'] = {'account_id': self.account, 'username': peer,
-                                           'position': position, 'server_id': server_id}
+            if server_id and kind == 1 and not outgoing:
+                event['_wercQuote'] = {'account_id': self.account, 'username': peer,
+                                       'position': position, 'server_id': server_id}
         if reference is not None:
             _, referenced_id, preview = reference
             event['_wercReference'] = {
@@ -564,7 +564,7 @@ class WeRC:
         rows = self.page(position - 1, 1, timeout=(1, 3))['data']
         return rows[0] if rows and self._native_location(rows[0]) == (key, position) else None
 
-    def _lookup_reference(self, key, before):
+    def _lookup_reference(self, key, before=None):
         account, peer, server_id = key
         try:
             document = self.request('GET', 'messages/native/lookup',
@@ -572,13 +572,13 @@ class WeRC:
                                     timeout=(1, 3)).json()
         except WeRCError as e:
             if e.status == 404 and e.upstream_code == 'NOT_FOUND':
+                if before is None:
+                    before = self.page(-1, 1, timeout=(1, 2))['next_cursor'] + 1
                 return self._scan_reference(key, before)  # Legacy router has no lookup endpoint.
             if e.status == 404 and e.upstream_code == 'MESSAGE_NOT_IN_OBSERVATIONS':
                 return None
             raise
-        row = document.get('data') if isinstance(document, dict) else None
-        location = self._native_location(row)
-        return row if location and location[0] == key and location[1] < before else None
+        return document.get('data') if isinstance(document, dict) else None
 
     def _scan_reference(self, key, before):
         # Legacy compatibility: an incomplete or ambiguous scan is a miss.
@@ -613,6 +613,8 @@ class WeRC:
                     group_id=_wxid_to_int(peer) if group else None, is_group=group,
                     segments=[{'type': 'text', 'data': {'text': text}}] if text else [],
                     native_key=event['_wercNativeKey'], ts=event['timestamp'],
+                    werc_quote=event.get('_wercQuote'), native_type=event['type'],
+                    native_position=event['_wercPosition'],
                     native_media=event.get('_wercMedia'),
                     quote_preview=(event.get('_wercReference') or {}).get('preview'))
 
@@ -635,6 +637,9 @@ class WeRC:
                 row = self._exact_row(key, position)
             else:
                 row = self._lookup_reference(key, before)
+                location = self._native_location(row)
+                if not location or location[0] != key or location[1] >= before:
+                    return None
             record = self._record_from_row(row)
             if record is None:
                 return None
@@ -782,10 +787,60 @@ class WeRC:
                                 params={'account_id': self.account}, files={'file': file_part}).json()['data']['id']
         return send_kind, asset_id
 
+    def _group_quote(self, store, mid, peer):
+        if mid is None:
+            return None, 'reply_target_miss'
+        original = store.get_message(mid)
+        cached = original or {}
+        key, quote = cached.get('native_key'), cached.get('werc_quote')
+        scope = (self.account, peer)
+        if (key and key[:2] != scope) or (quote and (quote.get('account_id'), quote.get('username')) != scope):
+            return None, 'source_scope_mismatch'
+        kind = cached.get('native_type')
+        if kind is not None and kind != 1:
+            return None, 'source_type_unsupported'
+        position = cached.get('native_position')
+        if quote and key and native_server_id(key[2]) and quote.get('server_id') == key[2]:
+            quote_position = quote.get('position')
+            if type(quote_position) is int and quote_position > 0 and position in (None, quote_position):
+                return quote, None
+
+        locator = store.werc_locator(None, mid=mid)
+        if locator:
+            _, saved_key, position = locator
+            if saved_key[:2] != scope:
+                return None, 'source_scope_mismatch'
+            if key and key != saved_key:
+                return None, 'source_identity_unconfirmed'
+            key = saved_key
+        elif not key and quote:
+            key = (*scope, quote.get('server_id'))
+            position = quote.get('position')
+        if not key or not native_server_id(key[2]):
+            return None, 'native_identifier_missing' if original else 'reply_target_miss'
+
+        row = self._exact_row(key, position) if type(position) is int and position > 0 else None
+        if row is None:
+            row = self._lookup_reference(key)
+        if row is None:
+            return None, 'source_identity_unconfirmed'
+        location = self._native_location(row)
+        if not location or location[0] != key:
+            if self.native_peer(row, include_outgoing=True) != peer:
+                return None, 'source_scope_mismatch'
+            return None, 'source_identity_unconfirmed' if location else 'native_identifier_missing'
+        source = self.event(row, lambda _: '', for_lookup=True)
+        if source and (source['type'] != 1 or source['_wercOutgoing']):
+            return None, 'source_type_unsupported'
+        if not source or not source.get('_wercQuote'):
+            return None, 'source_identity_unconfirmed'
+        return source['_wercQuote'], None
+
     def send_onebot(self, action, params, state, config):
         receipts = []
         outcome = '普通发送'
         phase, error_code = 'prepare', 'invalid_request'
+        group, reply_mid, quote_reason = False, None, None
         try:
             chain = onebot_segments(params['message'], params.get('auto_escape', False))
             if not isinstance(chain, list) or not all(isinstance(x, dict) and isinstance(x.get('type'), str)
@@ -795,28 +850,27 @@ class WeRC:
             if replies:
                 outcome = '原生引用不可用'
             group = action == 'send_group_msg' or (action == 'send_msg' and (params.get('message_type') == 'group' or 'group_id' in params))
+            if group and len(replies) == 1 and re.fullmatch(r'[1-9][0-9]{0,9}', str(replies[0])):
+                if int(replies[0]) < 2**31:
+                    reply_mid = int(replies[0])
             target = int(params['group_id' if group else 'user_id'])
             phase, error_code = 'resolve', 'session_unconfirmed'
             peer = self._resolve_session(target, group)
             if not peer:
+                if group and replies:
+                    quote_reason = 'source_scope_mismatch'
                 raise ValueError('当前 WeRC 账号的原生记录没有唯一可确认的微信会话映射，不按昵称猜测')
             phase, error_code = 'prepare', 'invalid_request'
             quote = None
             quote_omitted = False
-            if replies:
+            if replies and not group:
                 if len(replies) == 1:
                     original = state.get_message(replies[0]) or {}
                     quote = original.get('werc_quote')
                     if not quote or quote.get('account_id') != self.account or quote.get('username') != peer:
                         quote = None
-                    if group and quote and (not native_server_id(quote.get('server_id'))
-                            or type(quote.get('position')) is not int or quote['position'] <= 0
-                            or original.get('native_key') != (self.account, peer, quote['server_id'])):
-                        quote = None
                 if quote is None:
-                    if not group:
-                        raise ValueError('没有当前账号和会话中唯一可核验的原消息（只支持近期普通文字）')
-                    quote_omitted = True
+                    raise ValueError('没有当前账号和会话中唯一可核验的原消息（只支持近期普通文字）')
             jobs, mentions, text = [], [], ''
 
             def flush_text():
@@ -851,18 +905,33 @@ class WeRC:
                     flush_text()
                     jobs.append((kind, d))
                 else:
+                    if replies:
+                        quote_reason = 'reply_body_unsupported'
                     raise ValueError(f'不支持的 OneBot 段：{kind}')
             flush_text()
             if not jobs:
+                if replies:
+                    quote_reason = 'reply_body_unsupported'
                 raise ValueError('没有可发送内容')
             if replies and any(kind == 'mention' for kind, _ in jobs):
+                quote_reason = 'reply_body_unsupported'
                 raise ValueError('WeRC 无法在同一消息内同时发送原生引用和原生 @')
-            if group and quote and jobs[0][0] != 'text':
-                quote = None
-                quote_omitted = True
+            if group and replies:
+                if jobs[0][0] != 'text':
+                    quote_reason = 'reply_body_unsupported'
+                elif len(replies) != 1:
+                    quote_reason = 'multiple_reply_targets'
+                else:
+                    try:
+                        quote, quote_reason = self._group_quote(state, reply_mid, peer)
+                    except (ValueError, OSError, sqlite3.Error, requests.RequestException) as e:
+                        quote_reason = 'source_identity_ambiguous' if isinstance(e, WeRCError) and e.status == 409 else 'quote_lookup_failed'
+                        log.warning('WeRC 群引用 [%s] reply_id=%s：%s', quote_reason, reply_mid,
+                                    str(e) if isinstance(e, WeRCError) else type(e).__name__)
+                quote_omitted = quote is None
             if quote_omitted:
                 outcome = '普通发送'
-                log.info('WeRC 群回复：发送前无法确认或附带原生引用，已移除引用段；不猜其他消息')
+                log.info('WeRC 群引用 [omitted/%s] reply_id=%s：发送前已移除引用段', quote_reason, reply_mid)
             if quote:
                 # WeRC supports a text quote bubble, not a quoted attachment.
                 # Send it first so a rejected/unknown quote cannot send media or plain text.
@@ -900,18 +969,24 @@ class WeRC:
                     phase = 'send'
                     ticket = self.request('POST', 'messages/send-' + kind, headers={'Idempotency-Key':key}, json={'account_id':self.account, 'username':peer, **payload}).json()['data']
                 status = ticket['state']; receipts.append({'kind':kind,'state':status,'task':ticket.get('metadata',{}).get('id')})
-                log.info('WeRC %s发件箱：%s', '原生引用' if kind == 'quote' else '普通发送', status)
+                if kind == 'quote' and group:
+                    log.info('WeRC 原生引用发件箱：%s reply_id=%s', status, reply_mid)
+                else:
+                    log.info('WeRC %s发件箱：%s', '原生引用' if kind == 'quote' else '普通发送', status)
                 if status not in ('queued','submitting','awaiting_approval','server_accepted','recipient_confirmed'):
                     phase = 'outbox'
                     not_sent = status in ('rejected', 'canceled', 'expired')
                     error_code = 'outbox_not_sent' if not_sent else 'outbox_unknown'
-                    if not_sent and kind == 'quote':
-                        outcome = '原生引用未发送'
+                    if kind == 'quote':
+                        quote_reason = 'quote_outbox_rejected' if not_sent else 'quote_send_unconfirmed'
+                        if not_sent:
+                            outcome = '原生引用未发送'
                     raise ValueError(f'发件箱状态 {status}，请在 WeRC 核对；未自动重发')
             done = all(r['state'] in ('server_accepted','recipient_confirmed') for r in receipts)
             data = {'receipts': receipts}
             if quote_omitted:
                 data['quote'] = 'omitted'
+                data['quote_reason'] = quote_reason
             return {'status':'ok' if done else 'async','retcode':0 if done else 1,'data':data}
         except (ValueError, KeyError, TypeError, OSError, requests.RequestException) as e:
             error = {'phase': phase, 'code': error_code}
@@ -922,14 +997,24 @@ class WeRC:
             detail = str(e)
             if phase == 'send' and (not isinstance(e, WeRCError) or e.status >= 500 or e.status == 408):
                 error['code'] = 'send_unconfirmed'
+                if outcome == '原生引用发送未确认':
+                    quote_reason = 'quote_send_unconfirmed'
                 detail += '；发送结果未确认，请在 WeRC 核对；未自动重发'
             if phase == 'send' and isinstance(e, WeRCError) and e.status < 500 and e.status != 408:
-                outcome = '原生引用不可用' if outcome.startswith('原生引用') else '普通发送被拒绝'
+                if outcome == '原生引用发送未确认':
+                    quote_reason = 'quote_upstream_rejected'
+                    outcome = '原生引用不可用（WeRC 拒绝请求）'
+                else:
+                    outcome = '普通发送被拒绝'
             elif outcome == '普通发送' and error['code'] in ('outbox_unknown', 'send_unconfirmed'):
                 outcome = '普通发送未确认'
             wording = f'{outcome}：{detail}'
             if outcome.startswith('原生引用'):
                 wording += '；未补发普通文本'
-            log.warning('WeRC [%s/%s] %s', phase, error['code'], wording)
+            if group and quote_reason:
+                error['quote_reason'] = quote_reason
+                log.warning('WeRC [%s/%s/%s] reply_id=%s：%s', phase, error['code'], quote_reason, reply_mid, wording)
+            else:
+                log.warning('WeRC [%s/%s] %s', phase, error['code'], wording)
             return {'status':'failed','retcode':100,'wording':wording,
                     'data':{'receipts':receipts, 'error':error}}

@@ -45,6 +45,7 @@ def run(bundle):
 
     def native_reply(pos, reference, title):
         target = originals[reference]['payload']['message']['native_message_id'] if reference else '999'
+        originals[pos]['app_subtype'] = 57
         msg = originals[pos]['payload']['message']
         msg.update(text='', message_type=49, metadata=(
             f'<msg><appmsg><type>57</type><title>{title}</title><refermsg><type>1</type>'
@@ -72,6 +73,10 @@ def run(bundle):
     originals[29]['payload']['route'].update(sender='me', receiver='friend')
     originals[29]['payload']['message']['text'] = 'hello'  # Identical to the peer's originals.
     native_reply(30, 29, 'private answer to bot')
+    originals[30]['payload']['message']['native_message_id'] = '18446744073709551613'
+    originals[4] = row('friend', position=4)
+    native_reply(4, None, 'private quote from previous run')
+    history.insert(1, originals[4])
     for pos, target, title in [(31, 8, 'private answer to peer'), (32, 27, 'private answer to card'),
                                (33, 16, 'private answer to image'), (34, 26, 'private cross-room miss')]:
         originals[pos] = row('friend', position=pos)
@@ -239,7 +244,8 @@ def run(bundle):
                 assert body['account_id'] == original['account_id']
                 assert m['username'] == original['target_id']
                 assert m['server_id'] == original['message']['native_message_id']
-                rejection = {'reject request': 'QUOTE_SOURCE_INVALID', 'card unsupported': 'QUOTE_SOURCE_TYPE_UNSUPPORTED'}
+                rejection = {'reject request': 'QUOTE_SOURCE_INVALID', 'card unsupported': 'QUOTE_SOURCE_TYPE_UNSUPPORTED',
+                             'old WeRC': 'QUOTE_SOURCE_TYPE_UNSUPPORTED'}
                 if m['text'] in rejection:
                     self.reply({'error': {'code': rejection[m['text']]}}, 422)
                     return
@@ -350,7 +356,8 @@ def run(bundle):
                 assert body['message']['position'] == expected, body
             res = call('send_private_msg', {'user_id':private['user_id'], 'message':quoted(merged['message_id'], 'uncertain')})
             assert res['status'] == 'failed' and '原生引用发送未确认' in res['wording'], res
-            assert res['data']['error'] == {'phase': 'outbox', 'code': 'outbox_unknown'}, res
+            assert res['data']['error'] == {'phase': 'outbox', 'code': 'outbox_unknown',
+                                            'quote_reason': 'quote_send_unconfirmed'}, res
             res = call('send_private_msg', {'user_id':private['user_id'],'message':'offline reply'})
             assert res['status']=='async' and res['data']['receipts'][0]['task']=='test-ticket'
             receive_images.set()
@@ -469,6 +476,40 @@ def run(bundle):
             e = private_replies['private cross-room miss']
             assert e['message'] == [{'type':'text','data':{'text':'private cross-room miss'}}], e
             assert e['rcbridge_quote_preview'] == 'the same preview is not proof'
+            private_card = private_replies['private answer to bot']['message_id']
+
+            def send_private_quote(mid, text):
+                return call('send_private_msg', {'user_id': private['user_id'], 'message': quoted(mid, text)})
+
+            for mid, pos in [(private_card, 30), (historical_private_mid, 4)]:
+                offset = len(sent)
+                res = send_private_quote(mid, 'quote the card itself')
+                assert res['status'] == 'ok' and res['data']['receipts'][0]['kind'] == 'quote', res
+                assert len(sent) == offset + 1 and sent[-1][0] == '/api/v1/messages/send/quote', sent[offset:]
+                assert sent[-1][1]['message']['position'] == pos
+                assert sent[-1][1]['message']['server_id'] == originals[pos]['payload']['message']['native_message_id']
+
+            offset = len(sent)
+            res = send_private_quote(private_card, 'old WeRC')
+            assert res['status'] == 'async' and res['data']['quote'] == 'omitted', res
+            assert res['data']['quote_reason'] == 'source_type_unsupported', res
+            assert [path for path, _ in sent[offset:]] == ['/api/v1/messages/send/quote', '/api/v1/messages/send-text']
+            assert sent[-1][1]['text'] == 'old WeRC'
+
+            offset = len(sent)
+            unsupported_mid = private_replies['private answer to card']['message'][0]['data']['id']
+            res = send_private_quote(unsupported_mid, 'unsupported private share')
+            assert res['status'] == 'async' and res['data']['quote'] == 'omitted', res
+            assert res['data']['quote_reason'] == 'source_type_unsupported', res
+            assert len(sent) == offset + 1 and sent[-1][0] == '/api/v1/messages/send-text'
+            assert sent[-1][1]['text'] == 'unsupported private share'
+
+            offset = len(sent)
+            res = send_private_quote(private_card, 'uncertain')
+            assert res['status'] == 'failed' and res['data']['error'] == {
+                'phase': 'outbox', 'code': 'outbox_unknown', 'quote_reason': 'quote_send_unconfirmed'}, res
+            assert res['data']['receipts'] == [{'kind': 'quote', 'state': 'unknown', 'task': 'test-quote'}], res
+            assert len(sent) == offset + 1 and sent[-1][0] == '/api/v1/messages/send/quote', sent[offset:]
             for action in ('send_group_forward_msg', 'send_private_forward_msg', 'delete_msg'):
                 assert call(action)['status'] == 'failed'
             rich_turns.set()
@@ -514,6 +555,8 @@ def run(bundle):
             historical_mid = bridge_state.werc_message_id(('test-account', 'sample@chatroom', message['native_message_id']), 6)
             message = originals[5]['payload']['message']
             historical_share_mid = bridge_state.werc_message_id(('test-account', 'sample@chatroom', message['native_message_id']), 5)
+            message = originals[4]['payload']['message']
+            historical_private_mid = bridge_state.werc_message_id(('test-account', 'friend', message['native_message_id']), 4)
         proc=subprocess.Popen([str(bundle/'python/python.exe'),'-I','-B','-X','utf8',str(bundle/'app/desktop/desktop_service.py')],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=dict(os.environ,RCBRIDGE_SESSION=key,RCBRIDGE_HOME=tmp),text=True,encoding='utf8')
         try:
             line=proc.stdout.readline();assert line.startswith('RCBRIDGE_READY'),line
@@ -596,6 +639,7 @@ def run(bundle):
             text, quote = '/api/v1/messages/send-text', '/api/v1/messages/send/quote'
             upload_gif, send_gif = '/api/v1/media/emoticons', '/api/v1/messages/send-emoticon'
             expected = [text]*4 + ['/api/v1/media/images'] + [upload_gif, send_gif]*2 + [upload_gif] + [quote]*3 + [text] + [quote]*6 + [text]*3 + [quote]*3
+            expected += [quote, quote, quote, text, text, quote]
             assert [path for path, _ in sent] == expected, sent
             assert any(path == text and body.get('username') == 'friend' and body.get('text') == 'offline reply' for path, body in sent)
             assert image_calls == [('POST', i) for i in range(12, 17)] + [('GET', 16)] * 2, image_calls

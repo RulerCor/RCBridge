@@ -41,6 +41,7 @@ class Contract(unittest.TestCase):
         new = self.w.event(row(position=11), lambda _:None)['_wercQuote']
         self.messages = {12: {'werc_quote': old}, 13: {'werc_quote': new}}
         self.state.get_message = lambda mid: self.messages.get(int(mid)) if mid else None
+        self.state.werc_locator = Mock(return_value=None)
     def send(self, msg, peer='friend', group=False):
         action, target = ('send_group_msg', 'group_id') if group else ('send_private_msg', 'user_id')
         return self.w.send_onebot(action, {target: _wxid_to_int(peer), 'message': msg}, self.state, self.cfg)
@@ -388,15 +389,45 @@ class Contract(unittest.TestCase):
             self.assertEqual(self.send(body, peer, group=True)['status'], 'failed')
         self.w.request.assert_not_called()
 
-    def test_unavailable_quote_never_becomes_plain_text(self):
+    def test_unavailable_private_quote_keeps_text_with_reason(self):
         self.messages[14] = {'werc_quote': dict(self.messages[12]['werc_quote'], username='other')}
         self.messages[15] = {'werc_quote': dict(self.messages[12]['werc_quote'], account_id='other')}
-        for message in [quoted(0), quoted(999), quoted(14), quoted(15), quoted()[:1], quoted()+quoted(13)]:
-            with self.assertLogs('ob11-bridge', 'WARNING') as log:
+        self.messages[16] = {'native_type': 49, 'native_position': 8}
+        self.w.request.return_value.json.return_value = {'data': {'state': 'server_accepted'}}
+        for message, reason in [(quoted(0), 'reply_target_miss'), (quoted(999), 'reply_target_miss'),
+                                (quoted(14), 'source_scope_mismatch'), (quoted(15), 'source_scope_mismatch'),
+                                (quoted(16), 'native_identifier_missing'),
+                                (quoted()+quoted(13), 'multiple_reply_targets')]:
+            self.w.request.reset_mock()
+            with self.assertLogs('ob11-bridge', 'INFO') as log:
                 result = self.send(message)
-            self.assertEqual(result['status'], 'failed')
-            self.assertIn('原生引用不可用', log.output[-1])
+            self.assertEqual(result['status'], 'ok')
+            self.assertEqual(result['data']['quote'], 'omitted')
+            self.assertEqual(result['data']['quote_reason'], reason)
+            self.assertIn(f'[omitted/{reason}]', log.output[0])
+            self.w.request.assert_called_once()
+            self.assertEqual(self.w.request.call_args.args, ('POST', 'messages/send-text'))
+        self.w.request.reset_mock()
+        result = self.send(quoted()[:1])
+        self.assertEqual(result['data']['error']['quote_reason'], 'reply_body_unsupported')
         self.w.request.assert_not_called()
+
+    def test_private_card_recovery_rejects_a_different_position_or_server_id(self):
+        card = row(type_=49, position=17, server_id='18446744073709551613')
+        card.update(app_subtype=57, quote={'reply_text': 'card', 'target': {'server_id': '123'}})
+        quote = self.w.event(card, lambda _: None)['_wercQuote']
+        self.assertEqual(quote, dict(account_id='test-account', username='friend', position=17,
+                                     server_id='18446744073709551613'))
+        self.state.werc_locator.return_value = (999, ('test-account', 'friend', quote['server_id']), 17)
+        with patch.object(self.w, '_exact_row', return_value=None), patch.object(self.w, '_lookup_reference') as lookup:
+            lookup.return_value = card
+            self.assertEqual(self.w._resolve_quote(self.state, 999, 'friend'), (quote, None))
+            lookup.return_value = {**card, 'position': 18}
+            self.assertEqual(self.w._resolve_quote(self.state, 999, 'friend'), (None, 'source_identity_unconfirmed'))
+            lookup.return_value = row(type_=49, position=17, server_id='123')
+            self.assertEqual(self.w._resolve_quote(self.state, 999, 'friend'), (None, 'source_identity_unconfirmed'))
+            lookup.return_value = row('other', type_=49, position=17, server_id=quote['server_id'])
+            self.assertEqual(self.w._resolve_quote(self.state, 999, 'friend'), (None, 'source_scope_mismatch'))
 
     def test_uncertain_quote_or_unsupported_api_is_never_retried(self):
         for error, expected in [(None, '原生引用发送未确认'), (requests.Timeout(), '原生引用发送未确认'),

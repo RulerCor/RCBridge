@@ -538,7 +538,8 @@ class WeRC:
                 event['_wercMedia'] = (media_kind, position)
             if kind == 3:
                 event['_alphaMediaUrl'] = f'werc-image:{position}'
-            if server_id and not outgoing and (kind == 1 or (room and share_card)):
+            private_quote_card = not room and kind == 49 and row.get('app_subtype') == 57
+            if server_id and not outgoing and (kind == 1 or (room and share_card) or private_quote_card):
                 event['_wercQuote'] = {'account_id': self.account, 'username': peer,
                                        'position': position, 'server_id': server_id}
         if reference is not None:
@@ -787,32 +788,37 @@ class WeRC:
                                 params={'account_id': self.account}, files={'file': file_part}).json()['data']['id']
         return send_kind, asset_id
 
-    def _group_quote(self, store, mid, peer):
+    def _resolve_quote(self, store, mid, peer):
         if mid is None:
             return None, 'reply_target_miss'
         original = store.get_message(mid)
         cached = original or {}
         key, quote = cached.get('native_key'), cached.get('werc_quote')
         scope = (self.account, peer)
+        private = not is_werc_group(peer)
         if (key and key[:2] != scope) or (quote and (quote.get('account_id'), quote.get('username')) != scope):
             return None, 'source_scope_mismatch'
         kind = cached.get('native_type')
         if kind not in (None, 1, 49):
             return None, 'source_type_unsupported'
         position = cached.get('native_position')
-        if quote and key and native_server_id(key[2]) and quote.get('server_id') == key[2]:
+        if quote and native_server_id(quote.get('server_id')):
+            # Merged private text already carries the last verified text observation.
+            bound = key == (*scope, quote['server_id']) or (private and not key and kind is None)
             quote_position = quote.get('position')
-            if type(quote_position) is int and quote_position > 0 and position in (None, quote_position):
+            if bound and type(quote_position) is int and quote_position > 0 and position in (None, quote_position):
                 return quote, None
 
         locator = store.werc_locator(None, mid=mid)
         if locator:
-            _, saved_key, position = locator
+            _, saved_key, saved_position = locator
             if saved_key[:2] != scope:
                 return None, 'source_scope_mismatch'
             if key and key != saved_key:
                 return None, 'source_identity_unconfirmed'
-            key = saved_key
+            if private and position not in (None, saved_position):
+                return None, 'source_identity_unconfirmed'
+            key, position = saved_key, saved_position
         elif not key and quote:
             key = (*scope, quote.get('server_id'))
             position = quote.get('position')
@@ -829,6 +835,8 @@ class WeRC:
             if self.native_peer(row, include_outgoing=True) != peer:
                 return None, 'source_scope_mismatch'
             return None, 'source_identity_unconfirmed' if location else 'native_identifier_missing'
+        if private and position is not None and location[1] != position:
+            return None, 'source_identity_unconfirmed'
         source = self.event(row, lambda _: '', for_lookup=True)
         quote = (source or {}).get('_wercQuote')
         if quote:
@@ -852,27 +860,20 @@ class WeRC:
             if replies:
                 outcome = '原生引用不可用'
             group = action == 'send_group_msg' or (action == 'send_msg' and (params.get('message_type') == 'group' or 'group_id' in params))
-            if group and len(replies) == 1 and re.fullmatch(r'[1-9][0-9]{0,9}', str(replies[0])):
+            if len(replies) == 1 and re.fullmatch(r'[1-9][0-9]{0,9}', str(replies[0])):
                 if int(replies[0]) < 2**31:
                     reply_mid = int(replies[0])
             target = int(params['group_id' if group else 'user_id'])
             phase, error_code = 'resolve', 'session_unconfirmed'
             peer = self._resolve_session(target, group)
             if not peer:
-                if group and replies:
+                if replies:
                     quote_reason = 'source_scope_mismatch'
                 raise ValueError('当前 WeRC 账号的原生记录没有唯一可确认的微信会话映射，不按昵称猜测')
             phase, error_code = 'prepare', 'invalid_request'
             quote = None
             quote_omitted = False
-            if replies and not group:
-                if len(replies) == 1:
-                    original = state.get_message(replies[0]) or {}
-                    quote = original.get('werc_quote')
-                    if not quote or quote.get('account_id') != self.account or quote.get('username') != peer:
-                        quote = None
-                if quote is None:
-                    raise ValueError('没有当前账号和会话中唯一可核验的原消息（只支持近期普通文字）')
+            quote_scope = '群' if group else '私聊'
             jobs, mentions, text = [], [], ''
 
             def flush_text():
@@ -918,27 +919,26 @@ class WeRC:
             if replies and any(kind == 'mention' for kind, _ in jobs):
                 quote_reason = 'reply_body_unsupported'
                 raise ValueError('WeRC 无法在同一消息内同时发送原生引用和原生 @')
-            if group and replies:
+            if replies:
                 if jobs[0][0] != 'text':
                     quote_reason = 'reply_body_unsupported'
+                    if not group:
+                        raise ValueError('原生引用需要以可发送的文字开头')
                 elif len(replies) != 1:
                     quote_reason = 'multiple_reply_targets'
                 else:
                     try:
-                        quote, quote_reason = self._group_quote(state, reply_mid, peer)
+                        quote, quote_reason = self._resolve_quote(state, reply_mid, peer)
                     except (ValueError, OSError, sqlite3.Error, requests.RequestException) as e:
                         quote_reason = 'source_identity_ambiguous' if isinstance(e, WeRCError) and e.status == 409 else 'quote_lookup_failed'
-                        log.warning('WeRC 群引用 [%s] reply_id=%s：%s', quote_reason, reply_mid,
+                        log.warning('WeRC %s引用 [%s] reply_id=%s：%s', quote_scope, quote_reason, reply_mid,
                                     str(e) if isinstance(e, WeRCError) else type(e).__name__)
                 quote_omitted = quote is None
             if quote_omitted:
                 outcome = '普通发送'
-                log.info('WeRC 群引用 [omitted/%s] reply_id=%s：发送前已移除引用段', quote_reason, reply_mid)
+                log.info('WeRC %s引用 [omitted/%s] reply_id=%s：发送前已移除引用段', quote_scope, quote_reason, reply_mid)
             if quote:
-                # WeRC supports a text quote bubble, not a quoted attachment.
                 # Send it first so a rejected/unknown quote cannot send media or plain text.
-                if jobs[0][0] != 'text':
-                    raise ValueError('原生引用需要以可发送的文字开头')
                 jobs[0] = ('quote', jobs[0][1])
             else:
                 # Keep ordinary sends' existing upload-before-send behavior.
@@ -951,18 +951,26 @@ class WeRC:
                     outcome = '原生引用发送未确认'
                     message = {k: v for k, v in quote.items() if k != 'account_id'}
                     phase = 'send'
-                    ticket = self.request('POST', 'messages/send/quote', json={
-                        'account_id': self.account,
-                        'message': {**message, 'text': value, 'idempotency_key': key},
-                    }).json()['data']
-                elif kind == 'mention':
+                    try:
+                        ticket = self.request('POST', 'messages/send/quote', json={
+                            'account_id': self.account,
+                            'message': {**message, 'text': value, 'idempotency_key': key},
+                        }).json()['data']
+                    except WeRCError as e:
+                        # This exact validation error is returned before WeRC creates an outbox task.
+                        if group or (e.status, e.upstream_code) != (422, 'QUOTE_SOURCE_TYPE_UNSUPPORTED'):
+                            raise
+                        quote_omitted, quote_reason = True, 'source_type_unsupported'
+                        log.info('WeRC 私聊引用 [omitted/%s] reply_id=%s：%s', quote_reason, reply_mid, e)
+                        kind = 'text'
+                if kind == 'mention':
                     members, text = value
                     phase = 'send'
                     ticket = self.request('POST', 'messages/send/mention', json={
                         'account_id': self.account,
                         'message': {'username': peer, 'members': members, 'text': text, 'idempotency_key': key},
                     }).json()['data']
-                else:
+                elif kind != 'quote':
                     outcome = '普通发送'
                     if kind != 'text' and quote:
                         phase = 'upload'
@@ -971,7 +979,7 @@ class WeRC:
                     phase = 'send'
                     ticket = self.request('POST', 'messages/send-' + kind, headers={'Idempotency-Key':key}, json={'account_id':self.account, 'username':peer, **payload}).json()['data']
                 status = ticket['state']; receipts.append({'kind':kind,'state':status,'task':ticket.get('metadata',{}).get('id')})
-                if kind == 'quote' and group:
+                if kind == 'quote':
                     log.info('WeRC 原生引用发件箱：%s reply_id=%s', status, reply_mid)
                 else:
                     log.info('WeRC %s发件箱：%s', '原生引用' if kind == 'quote' else '普通发送', status)
@@ -1019,7 +1027,7 @@ class WeRC:
             wording = f'{outcome}：{detail}'
             if outcome.startswith('原生引用'):
                 wording += '；未补发普通文本'
-            if group and quote_reason:
+            if quote_reason:
                 error['quote_reason'] = quote_reason
                 log.warning('WeRC [%s/%s/%s] reply_id=%s：%s', phase, error['code'], quote_reason, reply_mid, wording)
             else:

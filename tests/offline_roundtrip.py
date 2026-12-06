@@ -25,7 +25,10 @@ def run(bundle):
     history = [row('known-private', position=2), row('sample@chatroom', type_=43, position=7)]
     originals = {pos: row(peer, position=pos) for pos, peer in
                  [(6, 'sample@chatroom'), (8, 'friend'), (9, 'other@chatroom'), (10, 'friend'), (11, 'friend')]}
-    history.insert(1, originals[6])
+    originals[5] = row('sample@chatroom', type_=49, position=5, server_id='18446744073709551614')
+    originals[5]['card'] = {'kind': 'app_share', 'title': '视频分享', 'url': 'https://bili2233.cn/example'}
+    originals[5]['payload']['message']['metadata'] = '<appmsg><type>4</type></appmsg>'
+    history[1:1] = [originals[5], originals[6]]
     assert originals[8]['payload']['message']['text'] == originals[11]['payload']['message']['text']
     originals.update({pos: row('friend', type_=3, position=pos) for pos in range(12, 17)})
     originals[17] = row('friend', position=17)
@@ -236,11 +239,15 @@ def run(bundle):
                 assert body['account_id'] == original['account_id']
                 assert m['username'] == original['target_id']
                 assert m['server_id'] == original['message']['native_message_id']
-                if m['text'] == 'reject request':
-                    self.reply({'error': {'code': 'QUOTE_SOURCE_INVALID'}}, 422)
+                rejection = {'reject request': 'QUOTE_SOURCE_INVALID', 'card unsupported': 'QUOTE_SOURCE_TYPE_UNSUPPORTED'}
+                if m['text'] in rejection:
+                    self.reply({'error': {'code': rejection[m['text']]}}, 422)
                     return
                 status = {'uncertain': 'unknown', 'reject outbox': 'rejected'}.get(m['text'], 'server_accepted')
-                self.reply({'data':{'state':status,'metadata':{'id':'test-quote'}}})
+                ticket = {'state': status, 'metadata': {'id': 'test-quote'}}
+                if status == 'rejected':
+                    ticket['error_code'] = 'QUOTE_SOURCE_NOT_FOUND'
+                self.reply({'data': ticket})
             else:
                 assert path == '/api/v1/messages/send-text'
                 code = {'invalid fields': 422, 'busy': 429}.get(body['text'])
@@ -409,6 +416,17 @@ def run(bundle):
             send_result = call('send_group_msg', {'group_id':_wxid_to_int('sample@chatroom'), 'message':quoted(historical_mid)})
             assert send_result['status'] == 'ok' and send_result['data']['receipts'][0]['kind'] == 'quote', send_result
             assert sent[-1][1]['message']['position'] == 6
+            for mid, pos in ((historical_share_mid, 5), (share['message_id'], 26)):
+                card_group = _wxid_to_int(originals[pos]['payload']['target_id'])
+                reply = call('send_group_msg', {'group_id': card_group, 'message': quoted(mid)})
+                assert reply['status'] == 'ok' and reply['data']['receipts'][0]['kind'] == 'quote', reply
+                assert sent[-1][0] == '/api/v1/messages/send/quote'
+                assert sent[-1][1]['message']['position'] == pos
+                assert sent[-1][1]['message']['server_id'] == originals[pos]['payload']['message']['native_message_id']
+            before_send = len(sent)
+            reply = call('send_group_msg', {'group_id': share['group_id'], 'message': quoted(share['message_id'], 'card unsupported')})
+            assert reply['status'] == 'failed' and reply['data']['error']['werc_code'] == 'QUOTE_SOURCE_TYPE_UNSUPPORTED', reply
+            assert len(sent) == before_send + 1 and sent[-1][0] == '/api/v1/messages/send/quote', sent[before_send:]
             for mid, reason in ((followup['message_id'], 'source_type_unsupported'),
                                 (123456, 'reply_target_miss'), (historical_mid, 'source_scope_mismatch')):
                 send_result = call('send_group_msg', {'group_id':group['group_id'], 'message':quoted(mid, 'unquoted group reply')})
@@ -422,6 +440,8 @@ def run(bundle):
                 assert len(sent) == before_send + 1 and sent[-1][0] == '/api/v1/messages/send/quote', sent[before_send:]
                 if body == 'reject request':
                     assert response['data']['error']['werc_code'] == 'QUOTE_SOURCE_INVALID', response
+                else:
+                    assert response['data']['error']['werc_code'] == 'QUOTE_SOURCE_NOT_FOUND', response
             send_result = call('send_group_msg', {'group_id':group['group_id'], 'message':quoted(first['message_id'], 'uncertain')})
             assert send_result['data']['error'] == {'phase': 'outbox', 'code': 'outbox_unknown',
                                                     'quote_reason': 'quote_send_unconfirmed'}, send_result
@@ -492,6 +512,8 @@ def run(bundle):
                             _msg_id_seq=bridge_state._MSG_ID_START, _msg_id_limit=bridge_state._MSG_ID_START):
             message = originals[6]['payload']['message']
             historical_mid = bridge_state.werc_message_id(('test-account', 'sample@chatroom', message['native_message_id']), 6)
+            message = originals[5]['payload']['message']
+            historical_share_mid = bridge_state.werc_message_id(('test-account', 'sample@chatroom', message['native_message_id']), 5)
         proc=subprocess.Popen([str(bundle/'python/python.exe'),'-I','-B','-X','utf8',str(bundle/'app/desktop/desktop_service.py')],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=dict(os.environ,RCBRIDGE_SESSION=key,RCBRIDGE_HOME=tmp),text=True,encoding='utf8')
         try:
             line=proc.stdout.readline();assert line.startswith('RCBRIDGE_READY'),line
@@ -573,7 +595,7 @@ def run(bundle):
             if isinstance(out,Exception):raise out
             text, quote = '/api/v1/messages/send-text', '/api/v1/messages/send/quote'
             upload_gif, send_gif = '/api/v1/media/emoticons', '/api/v1/messages/send-emoticon'
-            expected = [text]*4 + ['/api/v1/media/images'] + [upload_gif, send_gif]*2 + [upload_gif] + [quote]*3 + [text] + [quote]*3 + [text]*3 + [quote]*3
+            expected = [text]*4 + ['/api/v1/media/images'] + [upload_gif, send_gif]*2 + [upload_gif] + [quote]*3 + [text] + [quote]*6 + [text]*3 + [quote]*3
             assert [path for path, _ in sent] == expected, sent
             assert any(path == text and body.get('username') == 'friend' and body.get('text') == 'offline reply' for path, body in sent)
             assert image_calls == [('POST', i) for i in range(12, 17)] + [('GET', 16)] * 2, image_calls

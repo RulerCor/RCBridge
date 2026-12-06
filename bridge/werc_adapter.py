@@ -538,7 +538,7 @@ class WeRC:
                 event['_wercMedia'] = (media_kind, position)
             if kind == 3:
                 event['_alphaMediaUrl'] = f'werc-image:{position}'
-            if server_id and kind == 1 and not outgoing:
+            if server_id and not outgoing and (kind == 1 or (room and share_card)):
                 event['_wercQuote'] = {'account_id': self.account, 'username': peer,
                                        'position': position, 'server_id': server_id}
         if reference is not None:
@@ -797,7 +797,7 @@ class WeRC:
         if (key and key[:2] != scope) or (quote and (quote.get('account_id'), quote.get('username')) != scope):
             return None, 'source_scope_mismatch'
         kind = cached.get('native_type')
-        if kind is not None and kind != 1:
+        if kind not in (None, 1, 49):
             return None, 'source_type_unsupported'
         position = cached.get('native_position')
         if quote and key and native_server_id(key[2]) and quote.get('server_id') == key[2]:
@@ -830,17 +830,19 @@ class WeRC:
                 return None, 'source_scope_mismatch'
             return None, 'source_identity_unconfirmed' if location else 'native_identifier_missing'
         source = self.event(row, lambda _: '', for_lookup=True)
+        quote = (source or {}).get('_wercQuote')
+        if quote:
+            return quote, None
         if source and (source['type'] != 1 or source['_wercOutgoing']):
             return None, 'source_type_unsupported'
-        if not source or not source.get('_wercQuote'):
-            return None, 'source_identity_unconfirmed'
-        return source['_wercQuote'], None
+        return None, 'source_identity_unconfirmed'
 
     def send_onebot(self, action, params, state, config):
         receipts = []
         outcome = '普通发送'
         phase, error_code = 'prepare', 'invalid_request'
         group, reply_mid, quote_reason = False, None, None
+        outbox_code = None
         try:
             chain = onebot_segments(params['message'], params.get('auto_escape', False))
             if not isinstance(chain, list) or not all(isinstance(x, dict) and isinstance(x.get('type'), str)
@@ -981,7 +983,11 @@ class WeRC:
                         quote_reason = 'quote_outbox_rejected' if not_sent else 'quote_send_unconfirmed'
                         if not_sent:
                             outcome = '原生引用未发送'
-                    raise ValueError(f'发件箱状态 {status}，请在 WeRC 核对；未自动重发')
+                        code = ticket.get('error_code')
+                        if isinstance(code, str) and WERC_ERROR_CODE.fullmatch(code):
+                            outbox_code = code
+                    reason = f'（WeRC 错误码 {outbox_code}）' if outbox_code else ''
+                    raise ValueError(f'发件箱状态 {status}{reason}，请在 WeRC 核对；未自动重发')
             done = all(r['state'] in ('server_accepted','recipient_confirmed') for r in receipts)
             data = {'receipts': receipts}
             if quote_omitted:
@@ -990,6 +996,8 @@ class WeRC:
             return {'status':'ok' if done else 'async','retcode':0 if done else 1,'data':data}
         except (ValueError, KeyError, TypeError, OSError, requests.RequestException) as e:
             error = {'phase': phase, 'code': error_code}
+            if outbox_code:
+                error['werc_code'] = outbox_code
             if isinstance(e, WeRCError):
                 error.update(code=e.code, http_status=e.status)
                 if e.upstream_code:

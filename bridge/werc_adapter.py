@@ -538,8 +538,8 @@ class WeRC:
                 event['_wercMedia'] = (media_kind, position)
             if kind == 3:
                 event['_alphaMediaUrl'] = f'werc-image:{position}'
-            private_quote_card = not room and kind == 49 and row.get('app_subtype') == 57
-            if server_id and not outgoing and (kind == 1 or (room and share_card) or private_quote_card):
+            quote_card = kind == 49 and row.get('app_subtype') == 57
+            if server_id and not outgoing and (kind == 1 or (room and share_card) or quote_card):
                 event['_wercQuote'] = {'account_id': self.account, 'username': peer,
                                        'position': position, 'server_id': server_id}
         if reference is not None:

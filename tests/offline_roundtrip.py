@@ -15,6 +15,7 @@ def run(bundle):
     key=uuid.uuid4().hex; result=queue.Queue(); connected=threading.Event(); sent=[]
     allow_inbound = threading.Event(); later = threading.Event(); finished = threading.Event()
     receive_images = threading.Event(); group_turns = threading.Event(); rich_turns = threading.Event(); image_calls = []
+    native_pages = []
     png_b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN0kAAAAASUVORK5CYII='
     image_errors = {
         12: (422, 'RECEIVED_MEDIA_INVALID', False),
@@ -24,7 +25,9 @@ def run(bundle):
     }
     history = [row('known-private', position=2), row('sample@chatroom', type_=43, position=7)]
     originals = {pos: row(peer, position=pos) for pos, peer in
-                 [(6, 'sample@chatroom'), (8, 'friend'), (9, 'other@chatroom'), (10, 'friend'), (11, 'friend')]}
+                 [(3, 'sample@chatroom'), (6, 'sample@chatroom'), (8, 'friend'), (9, 'other@chatroom'),
+                  (10, 'friend'), (11, 'friend')]}
+    originals[7] = history[-1]
     originals[5] = row('sample@chatroom', type_=49, position=5, server_id='18446744073709551614')
     originals[5]['card'] = {'kind': 'app_share', 'title': '视频分享', 'url': 'https://bili2233.cn/example'}
     originals[5]['payload']['message']['metadata'] = '<appmsg><type>4</type></appmsg>'
@@ -53,6 +56,8 @@ def run(bundle):
         ))
 
     native_reply(23, 22, 'follow up question')
+    originals[23]['payload']['message']['native_message_id'] = '18446744073709551612'
+    originals[23]['card'] = {'kind': 'quote', 'text': 'follow up question'}
     originals[23]['quote'] = {'reply_text': 'follow up question', 'target': {
         'conversation': 'other@chatroom', 'server_id': originals[22]['payload']['message']['native_message_id'],
         'message_type': 1, 'text': 'previous bot answer'}}
@@ -76,7 +81,9 @@ def run(bundle):
     originals[30]['payload']['message']['native_message_id'] = '18446744073709551613'
     originals[4] = row('friend', position=4)
     native_reply(4, None, 'private quote from previous run')
-    history.insert(1, originals[4])
+    native_reply(3, None, 'group quote from previous run')
+    originals[3]['card'] = {'kind': 'quote', 'text': 'group quote from previous run'}
+    history[1:1] = [originals[3], originals[4]]
     for pos, target, title in [(31, 8, 'private answer to peer'), (32, 27, 'private answer to card'),
                                (33, 16, 'private answer to image'), (34, 26, 'private cross-room miss')]:
         originals[pos] = row('friend', position=pos)
@@ -183,6 +190,7 @@ def run(bundle):
                 query = parse_qs(urlsplit(self.path).query)
                 assert query['account_id'] == ['test-account']
                 after, limit = int(query['after'][0]), int(query['limit'][0])
+                native_pages.append((after, limit))
                 data = history[-limit:] if after == -1 else [x for x in history if x['position'] > after][:limit]
                 pos = data[-1]['position'] if data else max(after, 0)
                 self.reply({'data_mode':'native_observations','data':data,'next_cursor':pos})
@@ -423,20 +431,25 @@ def run(bundle):
             send_result = call('send_group_msg', {'group_id':_wxid_to_int('sample@chatroom'), 'message':quoted(historical_mid)})
             assert send_result['status'] == 'ok' and send_result['data']['receipts'][0]['kind'] == 'quote', send_result
             assert sent[-1][1]['message']['position'] == 6
-            for mid, pos in ((historical_share_mid, 5), (share['message_id'], 26)):
+            for mid, pos in ((historical_share_mid, 5), (share['message_id'], 26),
+                             (followup['message_id'], 23), (historical_group_card_mid, 3)):
                 card_group = _wxid_to_int(originals[pos]['payload']['target_id'])
+                page_offset = len(native_pages)
                 reply = call('send_group_msg', {'group_id': card_group, 'message': quoted(mid)})
                 assert reply['status'] == 'ok' and reply['data']['receipts'][0]['kind'] == 'quote', reply
                 assert sent[-1][0] == '/api/v1/messages/send/quote'
                 assert sent[-1][1]['message']['position'] == pos
                 assert sent[-1][1]['message']['server_id'] == originals[pos]['payload']['message']['native_message_id']
+                if pos in (23, 3):
+                    assert ((pos - 1, 1) in native_pages[page_offset:]) == (pos == 3)
             before_send = len(sent)
             reply = call('send_group_msg', {'group_id': share['group_id'], 'message': quoted(share['message_id'], 'card unsupported')})
             assert reply['status'] == 'failed' and reply['data']['error']['werc_code'] == 'QUOTE_SOURCE_TYPE_UNSUPPORTED', reply
             assert len(sent) == before_send + 1 and sent[-1][0] == '/api/v1/messages/send/quote', sent[before_send:]
-            for mid, reason in ((followup['message_id'], 'source_type_unsupported'),
-                                (123456, 'reply_target_miss'), (historical_mid, 'source_scope_mismatch')):
-                send_result = call('send_group_msg', {'group_id':group['group_id'], 'message':quoted(mid, 'unquoted group reply')})
+            for mid, group_id, reason in ((historical_unsupported_mid, _wxid_to_int('sample@chatroom'), 'source_type_unsupported'),
+                                          (123456, group['group_id'], 'reply_target_miss'),
+                                          (historical_mid, group['group_id'], 'source_scope_mismatch')):
+                send_result = call('send_group_msg', {'group_id':group_id, 'message':quoted(mid, 'unquoted group reply')})
                 assert send_result['status'] == 'async' and send_result['data']['quote'] == 'omitted', send_result
                 assert send_result['data']['quote_reason'] == reason, send_result
                 assert sent[-1][0] == '/api/v1/messages/send-text' and sent[-1][1]['text'] == 'unquoted group reply'
@@ -557,6 +570,10 @@ def run(bundle):
             historical_share_mid = bridge_state.werc_message_id(('test-account', 'sample@chatroom', message['native_message_id']), 5)
             message = originals[4]['payload']['message']
             historical_private_mid = bridge_state.werc_message_id(('test-account', 'friend', message['native_message_id']), 4)
+            message = originals[3]['payload']['message']
+            historical_group_card_mid = bridge_state.werc_message_id(('test-account', 'sample@chatroom', message['native_message_id']), 3)
+            message = originals[7]['payload']['message']
+            historical_unsupported_mid = bridge_state.werc_message_id(('test-account', 'sample@chatroom', message['native_message_id']), 7)
         proc=subprocess.Popen([str(bundle/'python/python.exe'),'-I','-B','-X','utf8',str(bundle/'app/desktop/desktop_service.py')],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=dict(os.environ,RCBRIDGE_SESSION=key,RCBRIDGE_HOME=tmp),text=True,encoding='utf8')
         try:
             line=proc.stdout.readline();assert line.startswith('RCBRIDGE_READY'),line
@@ -638,7 +655,7 @@ def run(bundle):
             if isinstance(out,Exception):raise out
             text, quote = '/api/v1/messages/send-text', '/api/v1/messages/send/quote'
             upload_gif, send_gif = '/api/v1/media/emoticons', '/api/v1/messages/send-emoticon'
-            expected = [text]*4 + ['/api/v1/media/images'] + [upload_gif, send_gif]*2 + [upload_gif] + [quote]*3 + [text] + [quote]*6 + [text]*3 + [quote]*3
+            expected = [text]*4 + ['/api/v1/media/images'] + [upload_gif, send_gif]*2 + [upload_gif] + [quote]*3 + [text] + [quote]*8 + [text]*3 + [quote]*3
             expected += [quote, quote, quote, text, text, quote]
             assert [path for path, _ in sent] == expected, sent
             assert any(path == text and body.get('username') == 'friend' and body.get('text') == 'offline reply' for path, body in sent)

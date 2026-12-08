@@ -72,7 +72,9 @@ class WebHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/status":
             ob_connected = state._ob_ws is not None and state._ob_ws_ready.is_set()
-            weflow_connected = state.bridge_instance is not None and (state.bridge_instance._sse_session is not None or getattr(state.bridge_instance, "werc_connected", False))
+            bridge = state.bridge_instance
+            weflow_connected = bridge is not None and (
+                bridge._sse_session is not None or getattr(bridge, "werc_connected", False))
             log_lines = []
             try:
                 with open("bridge.log", encoding="utf-8", errors="replace") as f:

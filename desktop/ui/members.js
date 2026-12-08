@@ -192,18 +192,23 @@ function matchesPerson(p, search) {
   return [p.name, p.wxid, p.uid].some(v => String(v).toLowerCase().includes(q));
 }
 
-function friendId(entry) {
-  const fields = String(entry).split(':');
-  if (fields.length === 1) return fields[0];
-  return fields[1] === 'FriendMessage' ? fields.at(-1) : '';
+function friendWhitelistEntry(uid) {
+  return `${peopleData.astrbot_platform_id}:FriendMessage:${uid}`;
+}
+
+function changeFriend(el) {
+  const uid = el.dataset.uid;
+  if (el.checked === peopleData.id_whitelist.includes(friendWhitelistEntry(uid))) friendChanges.delete(uid);
+  else friendChanges.set(uid, el.checked);
+  markDirty();
 }
 
 function renderFriends() {
-  const enabled = new Set(peopleData.id_whitelist.map(friendId));
+  const enabled = new Set(peopleData.id_whitelist);
   memberEl('fw_friends').innerHTML = peopleData.persons.filter(p => p.uid != null && matchesPerson(p, 'fwSearch')).map(p => {
-    const uid = String(p.uid), checked = friendChanges.get(uid) ?? enabled.has(uid);
+    const uid = String(p.uid), checked = friendChanges.get(uid) ?? enabled.has(friendWhitelistEntry(uid));
     return '<label class="chip"><input type="checkbox" data-uid="' + esc(uid) + '"' + (checked ? ' checked' : '')
-      + ' onchange="friendChanges.set(this.dataset.uid, this.checked);markDirty()">' + esc(p.name) + '</label>';
+      + ' onchange="changeFriend(this)">' + esc(p.name) + '</label>';
   }).join('') || '<p>没有可显示的好友。</p>';
 }
 
@@ -234,14 +239,10 @@ async function saveAll() {
       if (!result.synced) throw Error('桥接已保存，AstrBot 同步失败：' + result.message);
     }
     const enabled = memberEl('fw_enable').checked;
-    if (friendChanges.size || enabled !== peopleData.id_whitelist_enable) {
-      const data = {id_whitelist_enable:enabled};
-      if (friendChanges.size) {
-        data.id_whitelist = peopleData.id_whitelist.filter(entry => !friendChanges.has(friendId(entry)));
-        for (const [id, checked] of friendChanges) if (checked) data.id_whitelist.push(id);
-      }
-      await peopleRequest('/api/astrbot', data);
-    }
+    const data = {};
+    if (enabled !== peopleData.id_whitelist_enable) data.id_whitelist_enable = enabled;
+    if (friendChanges.size) data.friend_whitelist_changes = Object.fromEntries(friendChanges);
+    if (Object.keys(data).length) await peopleRequest('/api/astrbot', data);
     const latest = await peopleRequest('/api/people');
     peopleDirty = false;
     loadPeopleData(latest);

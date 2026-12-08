@@ -553,6 +553,7 @@ def read_overview() -> dict:
         "astrbot_enabled": bool(config.ASTRBOT_CONFIG_FILE),
         "astrbot_path": _astrbot_cfg_path() or "(未配置)",
         "astrbot_error": "" if astrbot_ok else cfg_err,
+        "astrbot_platform_id": pid,
         "persons": persons,
         "groups": groups,
         "group_name_import": bool(group_account),
@@ -647,6 +648,24 @@ def normalize_whitelist_entries(entries) -> list:
     return out
 
 
+def _apply_friend_whitelist_changes(entries, platform_id, changes):
+    if not isinstance(changes, dict) or any(
+        not isinstance(uid, str) or not uid.isascii() or not uid.isdecimal() or type(checked) is not bool
+        for uid, checked in changes.items()
+    ):
+        raise ValueError("私聊白名单变更需要数字 UID 和布尔选择值")
+    if entries is None:
+        entries = []
+    if not isinstance(entries, list):
+        raise ValueError("现有白名单必须是列表")
+
+    selections = {f"{platform_id}:FriendMessage:{uid}": checked for uid, checked in changes.items()}
+    updated = [entry for entry in entries if not isinstance(entry, str) or selections.get(entry, True)]
+    existing = {entry for entry in updated if isinstance(entry, str)}
+    updated.extend(entry for entry, checked in selections.items() if checked and entry not in existing)
+    return updated
+
+
 def update_astrbot_settings(payload: dict):
     """按面板提交更新 AstrBot 的白名单 / 主动回复设置。
 
@@ -660,7 +679,13 @@ def update_astrbot_settings(payload: dict):
     ps = cfg.setdefault("platform_settings", {})
     if "id_whitelist_enable" in payload:
         ps["enable_id_white_list"] = bool(payload["id_whitelist_enable"])
-    if "id_whitelist" in payload:
+    if "friend_whitelist_changes" in payload:
+        try:
+            ps["id_whitelist"] = _apply_friend_whitelist_changes(
+                ps.get("id_whitelist"), _platform_id(cfg), payload["friend_whitelist_changes"])
+        except ValueError as e:
+            return False, str(e)
+    elif "id_whitelist" in payload:
         ps["id_whitelist"] = normalize_whitelist_entries(payload["id_whitelist"])
 
     ltm = cfg.setdefault("provider_ltm_settings", {})

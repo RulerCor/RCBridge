@@ -40,6 +40,12 @@ class DirectoryTest(unittest.TestCase):
             'account_id': account, 'data_mode': 'local_categorized_directory', 'data': rows,
         }
 
+    def set_friend_rows(self, rows):
+        self.set_rows(rows)
+        response = self.legacy.request.return_value
+        response.json.return_value['data_mode'] = 'local_friend_directory'
+        self.legacy.request.side_effect = [WeRCError('contacts/directory', 403), response]
+
     def test_startup_and_periodic_refresh_find_new_and_renamed_group(self):
         gid = state._wxid_to_int('room@chatroom')
         self.cache.note_groups('a', ['room@chatroom'])
@@ -142,12 +148,41 @@ class DirectoryTest(unittest.TestCase):
             self.assertEqual({e['group_name'] for e in ob._api_get_group_list({})}, {'Name A', 'Manual A'})
 
     def test_legacy_friends_only_fallback_and_reclassification(self):
-        self.legacy.request.side_effect = [WeRCError('contacts/directory', 403), self.legacy.request.return_value]
-        self.legacy.request.return_value.json.return_value = {
-            'account_id': 'a', 'data_mode': 'local_friend_directory', 'data': [contact('f', 'friend', 'Friend'), contact('gh_fake', 'friend', 'Fake')],
-        }
+        self.set_friend_rows([contact('f', 'friend', 'Friend'), contact('gh_fake', 'friend', 'Fake')])
         self.cache.refresh(self.legacy)
         self.assertEqual(ob._api_get_friend_list({}), [dict(user_id=state._wxid_to_int('f'), nickname='Friend', remark='')])
         self.set_rows([contact('f', 'former', 'Friend'), contact('gh_true', 'subscription', 'Official')])
         self.cache.refresh(self.legacy)
         self.assertEqual(ob._api_get_friend_list({}), [])
+
+    def test_legacy_friend_snapshot_replaces_friends_and_preserves_other_kinds(self):
+        self.set_rows([
+            contact('room@chatroom', 'group', 'Room'),
+            contact('official', 'official_service', 'Official feed'),
+        ])
+        self.cache.refresh(self.legacy)
+        other_rows = ob._api_get_conversation_directory({})
+
+        self.set_friend_rows([contact('removed', 'friend', 'Removed contact'), contact('kept', 'friend', 'Kept contact')])
+        self.cache.refresh(self.legacy)
+        self.assertEqual({row['user_id'] for row in ob._api_get_friend_list({})},
+                         {state._wxid_to_int('removed'), state._wxid_to_int('kept')})
+
+        self.set_friend_rows([contact('kept', 'friend'), contact('official', 'friend', 'Wrong name')])
+        self.cache.refresh(self.legacy)
+        expected = [dict(user_id=state._wxid_to_int('kept'), nickname='Kept contact', remark='')]
+        self.assertEqual(ob._api_get_friend_list({}), expected)
+        self.assertEqual([row for row in ob._api_get_conversation_directory({}) if row['kind'] != 'friend'], other_rows)
+
+        for rows in ([], [contact('gh_invalid', 'friend'), contact('official', 'friend')]):
+            with self.subTest(rows=rows):
+                self.set_friend_rows(rows)
+                self.cache.refresh(self.legacy)
+                self.assertEqual(ob._api_get_friend_list({}), expected)
+
+        self.legacy.request.side_effect = [WeRCError('contacts/directory', 403), requests.ConnectionError('offline')]
+        with self.assertRaises(requests.ConnectionError):
+            self.cache.refresh(self.legacy)
+        self.assertEqual(ob._api_get_friend_list({}), expected)
+        with patch.object(ob, 'roster', directory.ConversationDirectory(self.path)):
+            self.assertEqual(ob._api_get_friend_list({}), expected)

@@ -75,6 +75,10 @@ KIND_VOICE = "voice"
 KIND_VIDEO = "video"
 KIND_UNKNOWN = "unknown"
 
+_WX_XML_ROOT = r"(?:msg|sysmsg|appmsg|emoji)(?=[\s/>])"
+_WX_XML_START_RE = re.compile(rf"(?:<\?xml\s[^?]*\?>\s*)?<{_WX_XML_ROOT}")
+_HTML_TAG_RE = re.compile(rf"</?(?!{_WX_XML_ROOT})\w+[^>]*>")
+
 
 # ============ appmsg type 码 → 语义 ============
 # 来源：实测抓取本项目 30 个会话、近 9000 条真实消息归纳（2026-09-23）。
@@ -438,14 +442,14 @@ def _strip_html(s: str) -> tuple[str, bool]:
     """
     if "<" not in s:
         return s, False
-    had = bool(re.search(r"</?\w+[^>]*>", s))
+    had = bool(_HTML_TAG_RE.search(s))
     if not had:
         return s, False
     # <br> / </p> 之类的换行标签先转成换行，避免文字粘连
     s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
     s = re.sub(r"</p>", "\n", s, flags=re.I)
-    # 其余标签直接去掉，保留标签之间的文字
-    s = re.sub(r"<[^>]+>", "", s)
+    # 去掉 HTML 标签，保留正文中提到的微信协议标签。
+    s = re.sub(rf"<(?!/?{_WX_XML_ROOT})[^>]+>", "", s)
     return s.strip(), True
 
 
@@ -552,7 +556,7 @@ def parse_content(content: str, bot_nicknames: tuple = ()) -> ParsedMessage:
     # 注意必须包含 `sysmsg`：撤回/入群提示的根标签是 `<sysmsg>`，
     # 它**不含 `<msg` 字样**，早期用 `<msg in s` 判断导致 16 条撤回消息
     # 把整坨 XML 漏进正文（2026-09-23 实测抓到）。
-    if re.search(r"<(msg|sysmsg|appmsg|emoji)\b", s):
+    if _WX_XML_START_RE.match(s):
         try:
             # ---------- 系统消息优先 ----------
             # 微信系统提示有两种包装，实测（2026-09-23）都会出现：
@@ -577,8 +581,8 @@ def parse_content(content: str, bot_nicknames: tuple = ()) -> ParsedMessage:
 
             atype = _appmsg_type(s)
 
-            # 系统关键词：只有标题/描述命中才算（避免正文里恰好提到）
-            if any(k in s for k in SYSTEM_KEYWORDS):
+            # 已知 appmsg 类型按协议识别，关键词用于未识别的类型。
+            if atype not in APPMSG_TYPES and any(k in s for k in SYSTEM_KEYWORDS):
                 head = _tag(s, "title") or _tag(s, "des")
                 if head and any(k in head for k in SYSTEM_KEYWORDS):
                     return _parse_system(s, bot_nicknames)

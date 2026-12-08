@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import requests
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'bridge'))
-from werc_adapter import WeRC, WeRCError, native_quote_fields, onebot_segments, sse_events, werc_sender_id
+from werc_adapter import WeRC, WeRCError, native_quote_fields, onebot_is_group, onebot_segments, sse_events, werc_sender_id
 import state as bridge_state
 from state import _wxid_to_int
 
@@ -30,6 +30,11 @@ GIF_BYTES = base64.b64decode(GIF_B64)
 
 def quoted(mid=12, text='reply'):
     return [{'type':'reply','data':{'id':mid}}, {'type':'text','data':{'text':text}}]
+
+
+def response(data):
+    return Mock(**{'json.return_value': {'data': data}})
+
 
 class Contract(unittest.TestCase):
     def setUp(self):
@@ -156,6 +161,31 @@ class Contract(unittest.TestCase):
             with self.subTest(unsupported=unsupported), self.assertRaises(ValueError):
                 onebot_segments(unsupported)
 
+    def test_onebot_is_group_uses_action_then_explicit_type_then_group_id(self):
+        for action, params, expected in (
+            ('send_group_msg', {'message_type': 'private'}, True),
+            ('send_private_msg', {'message_type': 'group', 'group_id': 1}, False),
+            ('send_msg', {'message_type': 'group'}, True),
+            ('send_msg', {'message_type': 'private', 'group_id': 1}, False),
+            ('send_msg', {'group_id': 1}, True),
+            ('send_msg', {'user_id': 1}, False),
+        ):
+            with self.subTest(action=action, params=params):
+                self.assertIs(onebot_is_group(action, params), expected)
+
+    def test_generic_private_reply_with_group_id_uses_private_peer(self):
+        room = 'first@chatroom'
+        self.w._remember_sessions((room,))
+        self.w.request.return_value = response({'state': 'server_accepted'})
+        result = self.w.send_onebot('send_msg', {
+            'message_type': 'private', 'user_id': _wxid_to_int('friend'),
+            'group_id': _wxid_to_int(room), 'message': quoted(),
+        }, self.state, self.cfg)
+        self.assertEqual(result['status'], 'ok')
+        self.w.request.assert_called_once()
+        self.assertEqual(self.w.request.call_args.args, ('POST', 'messages/send/quote'))
+        self.assertEqual(self.w.request.call_args.kwargs['json']['message']['username'], 'friend')
+
     def test_reject_ambiguous_and_self_and_wrong_scope(self):
         for patch in [{'route':None},{'schema_version':1},{'account_id':'other'},{'route':{'sender':'me','receiver':'friend','conversation':'friend'}}]:
             d=row();d['payload'].update(patch);self.assertIsNone(self.w.event(d,lambda _:None))
@@ -185,7 +215,7 @@ class Contract(unittest.TestCase):
         chain = [{'type': 'text', 'data': {'text': 'first'}},
                  {'type': 'image', 'data': {'file': 'base64://YQ=='}},
                  {'type': 'text', 'data': {'text': 'third'}}]
-        with patch.object(self.w, '_asset', return_value='asset'), self.assertLogs('ob11-bridge', 'WARNING') as log:
+        with patch.object(self.w, '_upload_asset', return_value=('image', 'asset')), self.assertLogs('ob11-bridge', 'WARNING') as log:
             result = self.send(chain)
         self.assertEqual(result['status'], 'failed')
         self.assertEqual(result['data']['error'], {'phase': 'outbox', 'code': 'outbox_unknown'})
@@ -308,7 +338,6 @@ class Contract(unittest.TestCase):
         self.assertIn('NATIVE_DISCONNECTED', result['wording'])
         self.assertIn('NATIVE_DISCONNECTED', log.output[-1])
     def test_media_upload_before_submit(self):
-        def response(data):m=Mock();m.json.return_value={'data':data};return m
         for kind,plural,endpoint in [('image','images','image'),('file','files','file'),('video','videos','video'),('record','audio','voice')]:
             self.w.request.reset_mock();self.w.request.side_effect=[response({'id':'asset'}),response({'state':'recipient_confirmed'})];r=self.send([{'type':kind,'data':{'file':'base64://YQ=='}}]);self.assertEqual(r['status'],'ok');self.assertEqual([c.args[1] for c in self.w.request.call_args_list],['media/'+plural,'messages/send-'+endpoint]);self.assertEqual(self.w.request.call_args.kwargs['json']['asset_id'],'asset')
     def test_image_content_routes_gif_and_preserves_static_image_route(self):
@@ -337,13 +366,26 @@ class Contract(unittest.TestCase):
                     self.assertEqual(post.kwargs['json'], {'account_id': 'test-account', 'username': 'friend', 'asset_id': 'test-asset'})
 
     def test_gif_after_quote_uses_native_emoticon_route(self):
-        self.w.request.side_effect = [Mock(**{'json.return_value': {'data': {'state': 'server_accepted'}}}),
-                                      Mock(**{'json.return_value': {'data': {'id': 'test-asset'}}}),
-                                      Mock(**{'json.return_value': {'data': {'state': 'queued'}}})]
-        result = self.send(quoted() + [{'type': 'image', 'data': {'file': 'base64://' + GIF_B64}}])
-        self.assertEqual(result['status'], 'async')
-        self.assertEqual([c.args[1] for c in self.w.request.call_args_list],
-                         ['messages/send/quote', 'media/emoticons', 'messages/send-emoticon'])
+        for quote_state in ('queued', 'server_accepted'):
+            with self.subTest(quote_state=quote_state):
+                self.w.request.reset_mock()
+                self.w.request.side_effect = [
+                    response({'state': quote_state}), response({'id': 'test-asset'}), response({'state': 'queued'}),
+                ]
+                result = self.send(quoted() + [{'type': 'image', 'data': {'file': 'base64://' + GIF_B64}}])
+                self.assertEqual(result['status'], 'async')
+                self.assertEqual(result['data']['receipts'][0]['state'], quote_state)
+                self.assertEqual([c.args[1] for c in self.w.request.call_args_list],
+                                 ['messages/send/quote', 'media/emoticons', 'messages/send-emoticon'])
+
+    def test_invalid_attachment_fails_before_any_quote_post(self):
+        for file in ('base64://%%', 123):
+            with self.subTest(file=file):
+                result = self.send(quoted() + [{'type': 'image', 'data': {'file': file}}])
+                self.assertEqual((result['status'], result['retcode']), ('failed', 100))
+                self.assertEqual(result['data']['error'], {'phase': 'upload', 'code': 'invalid_request'})
+                self.assertEqual(result['data']['receipts'], [])
+                self.w.request.assert_not_called()
 
     def test_reject_external_media(self):
         self.assertEqual(self.send([{'type':'file','data':{'file':'https://invalid.invalid/remote'}}])['status'],'failed');self.w.request.assert_not_called()
@@ -389,6 +431,43 @@ class Contract(unittest.TestCase):
             self.assertEqual(self.send(body, peer, group=True)['status'], 'failed')
         self.w.request.assert_not_called()
 
+    def test_quote_with_native_mention_keeps_only_validated_ordinary_jobs(self):
+        room = 'first@chatroom'
+        observation = row(room)
+        observation['author'] = {'id': 'friend', 'source': 'wechat_message_database'}
+        event = self.w.event(observation, lambda _: None)
+        self.w._remember_group_author(event)
+        self.w._remember_sessions((room,))
+        self.messages[12] = {'werc_quote': event['_wercQuote'], 'native_key': event['_wercNativeKey']}
+        self.cfg.MENTION_AS_TEXT = False
+        self.w.request.return_value = response({'state': 'server_accepted'})
+
+        result = self.send(f'[CQ:reply,id=12][CQ:at,qq={_wxid_to_int("friend")}] hello', room, group=True)
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual((result['data']['quote'], result['data']['quote_reason']), ('omitted', 'reply_body_unsupported'))
+        self.w.request.assert_called_once()
+        self.assertEqual(self.w.request.call_args.args, ('POST', 'messages/send/mention'))
+        message = self.w.request.call_args.kwargs['json']['message']
+        self.assertEqual((message['members'], message['text']), (['friend'], 'hello'))
+
+        self.w.request.reset_mock()
+        for message in ('[CQ:reply,id=12][CQ:at,qq=all] hello', f'[CQ:reply,id=12][CQ:at,qq={_wxid_to_int("friend")}]'):
+            with self.subTest(message=message):
+                self.assertEqual(self.send(message, room, group=True)['status'], 'failed')
+                self.w.request.assert_not_called()
+
+    def test_private_quote_with_leading_image_keeps_original_send_order(self):
+        self.w.request.side_effect = [response({'id': 'asset'}), response({'state': 'server_accepted'}),
+                                      response({'state': 'server_accepted'})]
+        image = {'type': 'image', 'data': {'file': 'base64://YQ=='}}
+        result = self.send(quoted()[:1] + [image] + quoted()[1:])
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual((result['data']['quote'], result['data']['quote_reason']), ('omitted', 'reply_body_unsupported'))
+        self.assertEqual([call.args for call in self.w.request.call_args_list], [
+            ('POST', 'media/images'), ('POST', 'messages/send-image'), ('POST', 'messages/send-text'),
+        ])
+        self.assertEqual(self.w.request.call_args.kwargs['json']['text'], 'reply')
+
     def test_unavailable_private_quote_keeps_text_with_reason(self):
         self.messages[14] = {'werc_quote': dict(self.messages[12]['werc_quote'], username='other')}
         self.messages[15] = {'werc_quote': dict(self.messages[12]['werc_quote'], account_id='other')}
@@ -429,6 +508,32 @@ class Contract(unittest.TestCase):
             lookup.return_value = row('other', type_=49, position=17, server_id=quote['server_id'])
             self.assertEqual(self.w._resolve_quote(self.state, 999, 'friend'), (None, 'source_scope_mismatch'))
 
+    def test_group_quote_recovery_keeps_the_saved_position(self):
+        room, server_id = 'first@chatroom', '18446744073709551613'
+        self.w._remember_sessions((room,))
+        self.state.werc_locator.return_value = (999, ('test-account', room, server_id), 17)
+        for position, reason in ((17, None), (18, 'source_identity_unconfirmed')):
+            with self.subTest(position=position):
+                source = row(room, position=position, server_id=server_id)
+                self.w.request.reset_mock()
+                self.w.page = Mock(return_value={'data': [source]})
+                accepted = response({'state': 'server_accepted'})
+                self.w.request.side_effect = [response(source), accepted] if reason else [accepted]
+                result = self.send(quoted(999), room, group=True)
+                self.assertEqual(result['status'], 'ok')
+                self.w.page.assert_called_once_with(16, 1, timeout=(1, 3))
+                if reason:
+                    self.assertEqual((result['data']['quote'], result['data']['quote_reason']), ('omitted', reason))
+                    self.assertEqual([call.args for call in self.w.request.call_args_list], [
+                        ('GET', 'messages/native/lookup'), ('POST', 'messages/send-text'),
+                    ])
+                    self.assertEqual(self.w.request.call_args.kwargs['json']['text'], 'reply')
+                else:
+                    self.w.request.assert_called_once()
+                    self.assertEqual(self.w.request.call_args.args, ('POST', 'messages/send/quote'))
+                    message = self.w.request.call_args.kwargs['json']['message']
+                    self.assertEqual((message['position'], message['server_id']), (17, server_id))
+
     def test_uncertain_quote_or_unsupported_api_is_never_retried(self):
         for error, expected in [(None, '原生引用发送未确认'), (requests.Timeout(), '原生引用发送未确认'),
                                 (WeRCError('messages/send/quote', 404), '原生引用不可用')]:
@@ -442,6 +547,78 @@ class Contract(unittest.TestCase):
             self.assertIn('未补发普通文本', result['wording'])
             self.w.request.assert_called_once()
             self.assertEqual(self.w.request.call_args.args, ('POST', 'messages/send/quote'))
+
+    def test_unknown_quote_with_null_metadata_returns_receipt_without_upload(self):
+        self.w.request.return_value = response({'state': 'unknown', 'metadata': None, 'error_code': 'NATIVE_DISCONNECTED'})
+        result = self.send(quoted() + [{'type': 'image', 'data': {'file': 'base64://YQ=='}}])
+        self.assertEqual((result['status'], result['retcode']), ('failed', 100))
+        self.assertEqual(result['data']['receipts'], [{'kind': 'quote', 'state': 'unknown', 'task': None}])
+        self.assertEqual(result['data']['error'], {
+            'phase': 'outbox', 'code': 'outbox_unknown', 'werc_code': 'NATIVE_DISCONNECTED',
+            'quote_reason': 'quote_send_unconfirmed',
+        })
+        self.w.request.assert_called_once()
+        self.assertEqual(self.w.request.call_args.args, ('POST', 'messages/send/quote'))
+
+    def test_non_quote_followup_retains_outbox_error_and_stops_chain(self):
+        image = {'type': 'image', 'data': {'file': 'base64://YQ=='}}
+        suffix = {'type': 'text', 'data': {'text': 'unsent suffix'}}
+        for state, code in (('unknown', 'outbox_unknown'), ('rejected', 'outbox_not_sent')):
+            with self.subTest(state=state):
+                self.w.request.reset_mock()
+                self.w.request.side_effect = [
+                    response({'state': 'server_accepted', 'metadata': {'id': 'original'}}),
+                    response({'id': 'asset'}),
+                    response({'state': state, 'metadata': {'id': 'followup'}, 'error_code': 'NATIVE_DISCONNECTED'}),
+                ]
+                result = self.send(quoted() + [image, suffix])
+                self.assertEqual(result['status'], 'failed')
+                self.assertEqual(result['data']['error'], {'phase': 'outbox', 'code': code, 'werc_code': 'NATIVE_DISCONNECTED'})
+                self.assertEqual(result['data']['receipts'], [
+                    {'kind': 'quote', 'state': 'server_accepted', 'task': 'original'},
+                    {'kind': 'image', 'state': state, 'task': 'followup'},
+                ])
+                self.assertEqual([call.args for call in self.w.request.call_args_list], [
+                    ('POST', 'messages/send/quote'), ('POST', 'media/images'), ('POST', 'messages/send-image'),
+                ])
+
+    def test_quote_omission_is_reported_for_queued_and_unknown_fallback(self):
+        for mid, reason in ((999, 'reply_target_miss'), (12, 'source_type_unsupported')):
+            for state, status in (('queued', 'async'), ('unknown', 'failed')):
+                with self.subTest(reason=reason, state=state):
+                    self.w.request.reset_mock()
+                    upstream = []
+                    expected = []
+                    if mid == 12:
+                        upstream.append(WeRCError('messages/send/quote', 422, 'QUOTE_SOURCE_TYPE_UNSUPPORTED'))
+                        expected.append(('POST', 'messages/send/quote'))
+                    upstream.append(response({'state': state, 'metadata': {'id': 'fallback'}}))
+                    expected.append(('POST', 'messages/send-text'))
+                    self.w.request.side_effect = upstream
+                    result = self.send(quoted(mid))
+                    self.assertEqual(result['status'], status)
+                    data = result['data']
+                    self.assertEqual((data['quote'], data['quote_reason']), ('omitted', reason))
+                    self.assertEqual(data['receipts'], [{'kind': 'text', 'state': state, 'task': 'fallback'}])
+                    if state == 'unknown':
+                        self.assertEqual(data['error'], {'phase': 'outbox', 'code': 'outbox_unknown', 'quote_reason': reason})
+                    self.assertEqual([call.args for call in self.w.request.call_args_list], expected)
+
+    def test_plain_and_quoted_text_preserve_whitespace(self):
+        text = '    indented\n'
+        self.w.request.return_value = response({'state': 'server_accepted'})
+        self.assertEqual(self.send(quoted(text=text))['status'], 'ok')
+        self.assertEqual(self.w.request.call_args.kwargs['json']['message']['text'], text)
+        result = self.w.send_onebot('send_private_msg', {
+            'user_id': _wxid_to_int('friend'), 'message': text, 'auto_escape': True,
+        }, self.state, self.cfg)
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(self.w.request.call_args.kwargs['json']['text'], text)
+        self.w.request.reset_mock()
+        for message in ('  \n', quoted(text='  \n')):
+            with self.subTest(message=message):
+                self.assertEqual(self.send(message)['status'], 'failed')
+                self.w.request.assert_not_called()
 
     def test_normal_send_and_auto_escaped_cq_are_logged_separately(self):
         self.w.request.return_value.json.return_value = {'data': {'state':'recipient_confirmed'}}

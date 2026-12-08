@@ -182,7 +182,11 @@ def make_handler(key, logon_startup):
 
         def startup_settings(self):
             current = _read_config()
-            return {'ok': True, 'launch_at_logon': logon_startup.enabled(),
+            try:
+                launch_at_logon = logon_startup.enabled()
+            except OSError:
+                launch_at_logon = None
+            return {'ok': True, 'launch_at_logon': launch_at_logon,
                     'auto_start_bridge': current.get('auto_start_bridge') is True,
                     'window_close_behavior': 'exit' if current.get('window_close_behavior') == 'exit' else 'tray'}
 

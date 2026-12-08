@@ -10,7 +10,7 @@ import threading
 import state
 import config
 from senders import create_sender
-from ob_client import _run_ob_client
+from ob_client import OneBotClient
 from bridge_core import WeFlowBridge
 from message_source import create_message_source
 
@@ -48,31 +48,17 @@ def _stop_bridge():
         state.clear_werc_files()
         state.stop_event.set()
 
-        # 切断 SSE 长连接，让 listen_sse() 从阻塞中退出。
+        # The reader owns the SSE response and closes it when it exits.
         with state.bridge_lock:
             bridge = state.bridge_instance
+            state.bridge_instance = None
             if bridge:
                 bridge.stop_requested.set()
-                if bridge._sse_session:
-                    try:
-                        bridge._sse_session.close()
-                        log.info("[Web] SSE 连接已断开")
-                    except Exception as e:
-                        log.warning(f"[Web] 断开 SSE 异常: {e}")
-
-        ws = state._ob_ws
-        loop = state._ob_ws_loop
-        if ws and loop and loop.is_running():
-            try:
-                import asyncio
-                asyncio.run_coroutine_threadsafe(ws.close(), loop)
-                log.info("[Web] WebSocket 连接已关闭")
-            except Exception as e:
-                log.warning(f"[Web] 关闭 WebSocket 异常: {e}")
 
         state._ob_ws_ready.clear()
         thread = state.ob_thread
         if thread is not None:
+            thread.request_stop()
             thread.join(timeout=5)
             if thread.is_alive():
                 log.warning("[Web] OB 客户端线程未能及时退出，将在后台自行结束")
@@ -126,7 +112,7 @@ def _bridge_loop(bridge, *, wait_for_werc=False):
                     people.sync_admins_to_astrbot()
             except Exception as e:
                 log.warning(f"管理员同步跳过: {e}")
-            thread = threading.Thread(target=_run_ob_client, daemon=True, name="ob11-client")
+            thread = OneBotClient(bridge.stop_requested)
             thread.start()
             state.ob_thread = thread
             log.info("[Web] 已启动")
@@ -140,7 +126,8 @@ def _bridge_loop(bridge, *, wait_for_werc=False):
             try:
                 bridge.listen_sse()
             except Exception as e:
-                log.error(f"SSE: {e}")
+                if not bridge.stop_requested.is_set():
+                    log.error(f"SSE: {e}")
             if bridge.stop_requested.is_set():
                 break
             log.warning("⚠️ SSE 断开，10s 后重连")
@@ -151,6 +138,8 @@ def _bridge_loop(bridge, *, wait_for_werc=False):
         with state.run_lock, state.bridge_lock:
             # 停止后若已再次启动，旧探测不能清除新实例的状态。
             if state.bridge_instance is bridge:
+                if state.ob_thread is not None:
+                    state.ob_thread.request_stop()
                 state.bridge_instance = None
                 state.stop_event.set()
                 state.running = False

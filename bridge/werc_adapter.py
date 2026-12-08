@@ -239,6 +239,15 @@ def onebot_segments(message, auto_escape=False):
     return chain
 
 
+def onebot_is_group(action, params):
+    """Resolve the OneBot send action's destination type."""
+    if action != 'send_msg':
+        return action == 'send_group_msg'
+    if 'message_type' in params:
+        return params['message_type'] == 'group'
+    return 'group_id' in params
+
+
 class WeRCError(ValueError):
     def __init__(self, path, status, upstream_code=None, *, retryable=None):
         self.status = status
@@ -764,8 +773,10 @@ class WeRC:
             bridge._sse_session = None
             bridge.werc_connected = False
 
-    def _asset(self, kind, data, attachments):
+    def _prepare_asset(self, kind, data, attachments):
         value = data.get('file') or data.get('url') or ''
+        if not isinstance(value, str):
+            raise ValueError('附件地址必须是字符串')
         filename = Path(data.get('name') or ('attachment.' + {'image':'png','file':'bin','record':'wav','video':'mp4'}[kind])).name
         if value.startswith('base64://'):
             if len(value) > 12 * 1024**2: raise ValueError('内联附件过大')
@@ -784,6 +795,10 @@ class WeRC:
             # WeRC checks the filename as well as the bytes. Do not transcode the GIF.
             upload_kind, send_kind = 'emoticons', 'emoticon'
             file_part = (Path(filename).stem + '.gif', raw, 'image/gif')
+        return upload_kind, send_kind, file_part
+
+    def _upload_asset(self, asset):
+        upload_kind, send_kind, file_part = asset
         asset_id = self.request('POST', 'media/' + upload_kind,
                                 params={'account_id': self.account}, files={'file': file_part}).json()['data']['id']
         return send_kind, asset_id
@@ -816,12 +831,13 @@ class WeRC:
                 return None, 'source_scope_mismatch'
             if key and key != saved_key:
                 return None, 'source_identity_unconfirmed'
-            if private and position not in (None, saved_position):
+            if position not in (None, saved_position):
                 return None, 'source_identity_unconfirmed'
             key, position = saved_key, saved_position
         elif not key and quote:
             key = (*scope, quote.get('server_id'))
-            position = quote.get('position')
+            if position is None:
+                position = quote.get('position')
         if not key or not native_server_id(key[2]):
             return None, 'native_identifier_missing' if original else 'reply_target_miss'
 
@@ -835,7 +851,7 @@ class WeRC:
             if self.native_peer(row, include_outgoing=True) != peer:
                 return None, 'source_scope_mismatch'
             return None, 'source_identity_unconfirmed' if location else 'native_identifier_missing'
-        if private and position is not None and location[1] != position:
+        if position is not None and location[1] != position:
             return None, 'source_identity_unconfirmed'
         source = self.event(row, lambda _: '', for_lookup=True)
         quote = (source or {}).get('_wercQuote')
@@ -847,6 +863,7 @@ class WeRC:
 
     def send_onebot(self, action, params, state, config):
         receipts = []
+        data = {'receipts': receipts}
         outcome = '普通发送'
         phase, error_code = 'prepare', 'invalid_request'
         group, reply_mid, quote_reason = False, None, None
@@ -859,7 +876,7 @@ class WeRC:
             replies = [seg['data'].get('id') for seg in chain if seg['type'] == 'reply']
             if replies:
                 outcome = '原生引用不可用'
-            group = action == 'send_group_msg' or (action == 'send_msg' and (params.get('message_type') == 'group' or 'group_id' in params))
+            group = onebot_is_group(action, params)
             if len(replies) == 1 and re.fullmatch(r'[1-9][0-9]{0,9}', str(replies[0])):
                 if int(replies[0]) < 2**31:
                     reply_mid = int(replies[0])
@@ -872,7 +889,6 @@ class WeRC:
                 raise ValueError('当前 WeRC 账号的原生记录没有唯一可确认的微信会话映射，不按昵称猜测')
             phase, error_code = 'prepare', 'invalid_request'
             quote = None
-            quote_omitted = False
             quote_scope = '群' if group else '私聊'
             jobs, mentions, text = [], [], ''
 
@@ -885,7 +901,7 @@ class WeRC:
                     jobs.append(('mention', (mentions.copy(), body)))
                     mentions.clear()
                 elif body:
-                    jobs.append(('text', body))
+                    jobs.append(('text', text))
                 text = ''
 
             for seg in chain:
@@ -916,14 +932,9 @@ class WeRC:
                 if replies:
                     quote_reason = 'reply_body_unsupported'
                 raise ValueError('没有可发送内容')
-            if replies and any(kind == 'mention' for kind, _ in jobs):
-                quote_reason = 'reply_body_unsupported'
-                raise ValueError('WeRC 无法在同一消息内同时发送原生引用和原生 @')
             if replies:
-                if jobs[0][0] != 'text':
+                if jobs[0][0] != 'text' or any(kind == 'mention' for kind, _ in jobs):
                     quote_reason = 'reply_body_unsupported'
-                    if not group:
-                        raise ValueError('原生引用需要以可发送的文字开头')
                 elif len(replies) != 1:
                     quote_reason = 'multiple_reply_targets'
                 else:
@@ -933,17 +944,21 @@ class WeRC:
                         quote_reason = 'source_identity_ambiguous' if isinstance(e, WeRCError) and e.status == 409 else 'quote_lookup_failed'
                         log.warning('WeRC %s引用 [%s] reply_id=%s：%s', quote_scope, quote_reason, reply_mid,
                                     str(e) if isinstance(e, WeRCError) else type(e).__name__)
-                quote_omitted = quote is None
-            if quote_omitted:
-                outcome = '普通发送'
-                log.info('WeRC %s引用 [omitted/%s] reply_id=%s：发送前已移除引用段', quote_scope, quote_reason, reply_mid)
+                if quote is None:
+                    data.update(quote='omitted', quote_reason=quote_reason)
+                    outcome = '普通发送'
+                    log.info('WeRC %s引用 [omitted/%s] reply_id=%s：发送前已移除引用段', quote_scope, quote_reason, reply_mid)
+            phase = 'upload'
+            jobs = [
+                (kind, self._prepare_asset(kind, value, config.ASTRBOT_ATTACHMENTS)) if kind in MEDIA else (kind, value)
+                for kind, value in jobs
+            ]
             if quote:
                 # Send it first so a rejected/unknown quote cannot send media or plain text.
                 jobs[0] = ('quote', jobs[0][1])
             else:
                 # Keep ordinary sends' existing upload-before-send behavior.
-                phase = 'upload'
-                jobs = [(kind, value) if kind in ('text', 'mention') else self._asset(kind, value, config.ASTRBOT_ATTACHMENTS)
+                jobs = [self._upload_asset(value) if kind in MEDIA else (kind, value)
                         for kind, value in jobs]
             for kind, value in jobs:
                 key = uuid.uuid4().hex
@@ -960,7 +975,8 @@ class WeRC:
                         # This exact validation error is returned before WeRC creates an outbox task.
                         if group or (e.status, e.upstream_code) != (422, 'QUOTE_SOURCE_TYPE_UNSUPPORTED'):
                             raise
-                        quote_omitted, quote_reason = True, 'source_type_unsupported'
+                        quote_reason = 'source_type_unsupported'
+                        data.update(quote='omitted', quote_reason=quote_reason)
                         log.info('WeRC 私聊引用 [omitted/%s] reply_id=%s：%s', quote_reason, reply_mid, e)
                         kind = 'text'
                 if kind == 'mention':
@@ -972,13 +988,16 @@ class WeRC:
                     }).json()['data']
                 elif kind != 'quote':
                     outcome = '普通发送'
-                    if kind != 'text' and quote:
+                    if kind in MEDIA and quote:
                         phase = 'upload'
-                        kind, value = self._asset(kind, value, config.ASTRBOT_ATTACHMENTS)
+                        kind, value = self._upload_asset(value)
                     payload = {'text': value, 'wait_seconds': 2} if kind == 'text' else {'asset_id': value}
                     phase = 'send'
                     ticket = self.request('POST', 'messages/send-' + kind, headers={'Idempotency-Key':key}, json={'account_id':self.account, 'username':peer, **payload}).json()['data']
-                status = ticket['state']; receipts.append({'kind':kind,'state':status,'task':ticket.get('metadata',{}).get('id')})
+                status = ticket['state']
+                metadata = ticket.get('metadata')
+                task = metadata.get('id') if isinstance(metadata, dict) else None
+                receipts.append({'kind':kind,'state':status,'task':task})
                 if kind == 'quote':
                     log.info('WeRC 原生引用发件箱：%s reply_id=%s', status, reply_mid)
                 else:
@@ -991,16 +1010,12 @@ class WeRC:
                         quote_reason = 'quote_outbox_rejected' if not_sent else 'quote_send_unconfirmed'
                         if not_sent:
                             outcome = '原生引用未发送'
-                        code = ticket.get('error_code')
-                        if isinstance(code, str) and WERC_ERROR_CODE.fullmatch(code):
-                            outbox_code = code
+                    code = ticket.get('error_code')
+                    if isinstance(code, str) and WERC_ERROR_CODE.fullmatch(code):
+                        outbox_code = code
                     reason = f'（WeRC 错误码 {outbox_code}）' if outbox_code else ''
                     raise ValueError(f'发件箱状态 {status}{reason}，请在 WeRC 核对；未自动重发')
             done = all(r['state'] in ('server_accepted','recipient_confirmed') for r in receipts)
-            data = {'receipts': receipts}
-            if quote_omitted:
-                data['quote'] = 'omitted'
-                data['quote_reason'] = quote_reason
             return {'status':'ok' if done else 'async','retcode':0 if done else 1,'data':data}
         except (ValueError, KeyError, TypeError, OSError, requests.RequestException) as e:
             error = {'phase': phase, 'code': error_code}
@@ -1032,5 +1047,5 @@ class WeRC:
                 log.warning('WeRC [%s/%s/%s] reply_id=%s：%s', phase, error['code'], quote_reason, reply_mid, wording)
             else:
                 log.warning('WeRC [%s/%s] %s', phase, error['code'], wording)
-            return {'status':'failed','retcode':100,'wording':wording,
-                    'data':{'receipts':receipts, 'error':error}}
+            data['error'] = error
+            return {'status':'failed','retcode':100,'wording':wording,'data':data}

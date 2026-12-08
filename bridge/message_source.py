@@ -26,6 +26,17 @@ log = logging.getLogger("ob11-bridge")
 
 
 _ALPHA_MEDIA_SCHEME = "alpha-media://"
+_ALPHA_MEDIA_XML = re.compile(
+    r"\s*(?:<\?xml\s[^?]*\?>\s*)?(?:<msg(?:\s[^>]*)?>\s*)?"
+    r"<(img|videomsg|voipmsg|voice)(?=[\s/>])",
+    re.I,
+)
+_ALPHA_MEDIA_PLACEHOLDERS = {
+    "img": "[图片]",
+    "videomsg": "[视频]",
+    "voipmsg": "[语音]",
+    "voice": "[语音]",
+}
 
 
 def alpha_media_uri_to_url(uri: str) -> str:
@@ -305,16 +316,19 @@ class AlphaSource(BaseMessageSource):
             timeout=timeout,
         )
 
-    def ensure_account(self) -> str:
-        """返回 Alpha accountId；未配置时自动选择唯一/当前选中账号。"""
-        if self._account_id:
-            return self._account_id
+    def _request_accounts(self) -> requests.Response:
         r = self._get("/api/v1/accounts", timeout=8)
         if r.status_code == 401:
             raise MessageSourceError("Alpha Access Token 无效")
         if r.status_code != 200:
             raise MessageSourceError(f"Alpha accounts HTTP {r.status_code}")
-        payload = r.json()
+        return r
+
+    def ensure_account(self) -> str:
+        """返回 Alpha accountId；未配置时自动选择唯一/当前选中账号。"""
+        if self._account_id:
+            return self._account_id
+        payload = self._request_accounts().json()
         accounts = payload.get("accounts") or []
         selected = [a for a in accounts if a.get("selected")]
         ready = [a for a in accounts if a.get("ready") or a.get("usable")]
@@ -353,7 +367,10 @@ class AlphaSource(BaseMessageSource):
         if not config.ALPHA_ACCESS_TOKEN:
             return False, 0, "未配置 Alpha Access Token"
         try:
-            self.ensure_account()
+            if self._account_id:
+                self._request_accounts()
+            else:
+                self.ensure_account()
             return True, 200, "Alpha API 正常"
         except MessageSourceError as e:
             return False, 0, str(e)
@@ -439,23 +456,8 @@ class AlphaSource(BaseMessageSource):
           拿 mediaUrl 下载真实字节。
         - appmsg（链接/文件/合并转发）保留原 XML，交给 wx_msg_parser。
         """
-        s = content or ""
-        if not s:
-            return s
-        # 顶层表情（Alpha 实测形态：<msg><emoji ... cdnurl=...>...</msg>）
-        if "<emoji" in s and "<appmsg" not in s:
-            return s
-        # 避免把 appmsg 里嵌的 <img> 缩略图误判成图片消息
-        if "<appmsg" in s:
-            return s
-        if re.search(r"<img\b", s, re.I):
-            return "[图片]"
-        if re.search(r"<videomsg\b", s, re.I):
-            return "[视频]"
-        if (re.search(r"<voipmsg\b", s, re.I)
-                or re.search(r"<voice\b", s, re.I)):
-            return "[语音]"
-        return s
+        match = _ALPHA_MEDIA_XML.match(content)
+        return _ALPHA_MEDIA_PLACEHOLDERS[match[1].lower()] if match else content
 
     def normalize_event(self, data: dict) -> dict:
         """Alpha SSE / 历史记录 → bridge_core 兼容字段。
@@ -529,6 +531,7 @@ class AlphaSource(BaseMessageSource):
 
         # Alpha 有的接口把正文放 content，有的放 text；两处都兼容。
         raw_content = str(out.get("content") or out.get("text") or "")
+        out["content"] = raw_content
         if not raw_content.strip():
             # Alpha 0.2.0 实测：图片/视频/语音媒体事件可能是空内容。
             event_type = infer_event_type(out)
@@ -538,10 +541,10 @@ class AlphaSource(BaseMessageSource):
                 out["content"] = "[视频]"
             elif event_type == 34:
                 out["content"] = "[语音]"
-            else:
-                out["content"] = raw_content
         else:
-            out["content"] = self._classify_content(raw_content)
+            classified = self._classify_content(raw_content)
+            if classified != raw_content and infer_event_type(out) != 1:
+                out["content"] = classified
 
         # 让取图层优先直接使用 SSE/历史记录已带上的媒体地址，
         # 避免再次查询历史列表时因分页/排序变化而取到别的图片。

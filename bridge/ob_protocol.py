@@ -18,10 +18,11 @@ import time
 import logging
 
 import requests
+from concurrent.futures import TimeoutError as FutureTimeout
 
 import state
 import config
-from werc_adapter import WeRC, WeRCError
+from werc_adapter import WeRC, WeRCError, onebot_is_group, onebot_segments
 from werc_directory import current_account, display_name, roster
 
 log = logging.getLogger("ob11-bridge")
@@ -154,6 +155,33 @@ def _api_get_stranger_info(params: dict) -> dict:
             "sex": "unknown", "age": 0}
 
 
+def _restore_cached_images(source, rec):
+    segments = list(rec['segments'])
+    remaining = 12 * 1024**2
+    for index, (account, peer, observation_id, position) in rec['native_images'].items():
+        if account != source.account or remaining <= 9:
+            continue
+        try:
+            rows = source.page(position - 1, 1, timeout=(1, 3))['data']
+        except (ValueError, requests.RequestException) as exc:
+            log.warning('WeRC get_msg 图片定位不可用（%s）', str(exc) if isinstance(exc, WeRCError) else type(exc).__name__)
+            continue
+        if not rows:
+            continue
+        row = rows[0]
+        if source.native_peer(row) != peer or row.get('position') != position:
+            continue
+        payload = row['payload']
+        message = payload.get('message')
+        if payload.get('id') != observation_id or not isinstance(message, dict) or message.get('message_type') != 3:
+            continue
+        segment = source.quoted_media((3, position), min(config.IMAGE_MAX_BYTES, (remaining - 9) // 4 * 3))
+        if segment:
+            segments[index] = segment
+            remaining -= len(segment['data']['file'])
+    return {**rec, 'segments': segments}
+
+
 def _api_get_msg(params: dict) -> dict:
     """Return the original exact observation for a WeRC reference when available."""
     try:
@@ -166,15 +194,20 @@ def _api_get_msg(params: dict) -> dict:
     rec = state.get_message(mid)
     if rec:
         key, quote = rec.get('native_key'), rec.get('werc_quote')
-        if (key and key[0] != account) or (quote and quote.get('account_id') != account):
+        if (rec.get('werc_account') not in (None, account) or (key and key[0] != account)
+                or (quote and quote.get('account_id') != account)):
             return {}
-    if account and (not rec or rec.get('native_media')):
+    if account and (not rec or rec.get('native_media') or rec.get('native_images')):
         source = WeRC.from_config(config.config)
         if source.account != account:
             return {}
         try:
-            original = source.restore_message(mid)
-        except (WeRCError, requests.RequestException) as e:
+            if rec and rec.get('native_images'):
+                rec = _restore_cached_images(source, rec)
+                original = None
+            else:
+                original = source.restore_message(mid)
+        except (ValueError, OSError, requests.RequestException) as e:
             log.warning('WeRC get_msg 回查不可用（%s）', str(e) if isinstance(e, WeRCError) else type(e).__name__)
             original = None
         if original:
@@ -427,8 +460,10 @@ def fix_display_names(text: str) -> str:
     return text
 
 
-async def _handle_ob_api(data: dict):
+async def _handle_ob_api(data: dict, *, ws=None):
     """处理 AstrBot 发来的 API 请求。"""
+    if ws is None:
+        ws = state._ob_ws
     action = data.get("action", "")
     params = data.get("params", {})
     echo = data.get("echo", "")
@@ -436,8 +471,8 @@ async def _handle_ob_api(data: dict):
 
     send_actions = ('send_msg', 'send_group_msg', 'send_private_msg')
     if not isinstance(action, str) or (action not in _READ_API and action not in send_actions):
-        if state._ob_ws:
-            await state._ob_ws.send(json.dumps({'status': 'failed', 'retcode': 1404,
+        if ws is not None:
+            await ws.send(json.dumps({'status': 'failed', 'retcode': 1404,
                                                 'wording': '不支持此 OneBot API', 'data': None, 'echo': echo},
                                                ensure_ascii=False))
         return
@@ -445,47 +480,50 @@ async def _handle_ob_api(data: dict):
         sender = state.sender_instance
         result = (await asyncio.to_thread(sender.send_onebot, action, params, state, config)) if sender else {
             'status': 'failed', 'retcode': 100, 'wording': 'WeRC 发送器尚未就绪', 'data': None}
-        if state._ob_ws:
-            await state._ob_ws.send(json.dumps({**result, "echo": echo}, ensure_ascii=False))
+        if ws is not None:
+            await ws.send(json.dumps({**result, "echo": echo}, ensure_ascii=False))
         return
 
     # 只读查询类：数据必须随响应一起回去，所以在回响应之前先算好
     resp_data = {"status": "ok", "retcode": 0, "data": {}}
     handler = _READ_API.get(action)
+    sender = state.sender_instance
     if handler is not None:
         try:
             resp_data["data"] = (await asyncio.to_thread(handler, params) if action == "get_msg" else handler(params))
         except Exception as e:
             log.warning("[OB11] %s: %s", action, e)
             resp_data.update(status='failed', retcode=100, data=None)
+    else:
+        try:
+            is_group = onebot_is_group(action, params)
+            target = params['group_id' if is_group else 'user_id']
+            if type(target) not in (int, str):
+                raise ValueError('无效的目标会话 ID')
+            target_id = int(target)
+            message = onebot_segments(params['message'], params.get('auto_escape', False))
+            if not isinstance(message, list) or not all(
+                isinstance(seg, dict) and isinstance(seg.get('data'), dict) for seg in message
+            ):
+                raise ValueError('无效的 OneBot 消息链')
+            lookup = state.get_session_id if config.SEND_METHOD == 'alpha_api' else state.get_contact
+            contact = lookup(target_id) if target_id > 0 else None
+            if not contact or not sender:
+                raise ValueError('目标会话未确认或发送器尚未就绪')
+        except (TypeError, ValueError, KeyError, OverflowError) as error:
+            resp_data.update(status='failed', retcode=100, data=None, wording=str(error))
 
     # 先回响应（必须在处理消息前回，否则 AstrBot 超时）
-    resp_sent = False
-    if echo:
+    if "echo" in data:
         resp_data["echo"] = echo
-    # 如果 WS 暂时断连，等一会重试
-    for retry in range(10):
+    if ws is not None:
         try:
-            if state._ob_ws:
-                await state._ob_ws.send(json.dumps(resp_data, ensure_ascii=False))
-                resp_sent = True
-                log.info(f"[OB11] 已回响应: {action}")
-                break
-            if retry < 9:
-                await asyncio.sleep(0.5)
+            await ws.send(json.dumps(resp_data, ensure_ascii=False))
+            log.info(f"[OB11] 已回响应: {action}")
         except Exception as e:
-            log.warning(f"[OB11] 回响应失败 (重试 {retry}/10): {e}")
-            if retry < 9:
-                await asyncio.sleep(0.5)
-    if not resp_sent:
-        log.warning(f"[OB11] 无法回响应（WS 未连接），消息仍尝试本地处理: {action}")
+            log.warning(f"[OB11] 未能向原连接返回 {action} 的响应: {e}")
 
-    if action in ("send_msg", "send_private_msg", "send_group_msg"):
-        is_group = action == "send_group_msg"
-        target_id = params.get("group_id" if is_group else "user_id", 0)
-        message = params.get("message", [])
-        contact = state.get_contact(target_id, str(target_id))
-
+    if action in send_actions and resp_data["status"] == "ok":
         # 原始消息链落日志：分条/引用/顺序类问题全靠它定位。
         # （正文里常含换行，排障时务必先合并续行再看，见 dump_bridge_window.py）
         try:
@@ -523,6 +561,7 @@ async def _handle_ob_api(data: dict):
         # 两者都关则忽略 reply 段，回复为纯文本。
         quote_prefix = None
         quote_target = None          # 原生引用要定位的原消息内容
+        send_quote = getattr(sender, "send_quote", None)
         at_prefix = ""               # @ 段转成的文字前缀
         for seg in message:
             if not isinstance(seg, dict):
@@ -532,7 +571,10 @@ async def _handle_ob_api(data: dict):
 
             if seg_type == "reply":
                 orig = state.get_message(seg_data.get("id"))
-                if config.QUOTE_REPLY_NATIVE:
+                if orig and (orig.get('is_group') != is_group or
+                             orig.get('group_id' if is_group else 'user_id') != target_id):
+                    orig = None
+                if config.QUOTE_REPLY_NATIVE and callable(send_quote):
                     content = (orig.get("content") or "").strip() if orig else ""
                     # 占位内容（[表情]/[图片] 等）不能做原生引用目标：
                     # UIA 里表情/图片气泡的 Name 也含「[表情]」，按内容找
@@ -585,12 +627,12 @@ async def _handle_ob_api(data: dict):
                     if quote_target:
                         # 原生引用发出（内部失败会自动降级）
                         sent_ok = await asyncio.to_thread(
-                            state.sender_instance.send_quote,
+                            send_quote,
                             contact, quote_target, text)
                         quote_target = None
                     else:
                         sent_ok = await asyncio.to_thread(
-                            state.sender_instance.send_text, contact, text)
+                            sender.send_text, contact, text)
                     if not sent_ok:
                         log.error(f"[OB11] 文字发送失败至 {contact}: {text[:50]}")
                         continue
@@ -636,7 +678,7 @@ async def _handle_ob_api(data: dict):
                     try:
                         # 使用线程池执行同步的 UIA 发送，避免阻塞事件循环
                         sent_ok = await asyncio.to_thread(
-                            state.sender_instance.send_image, contact, img_path)
+                            sender.send_image, contact, img_path)
                     except Exception as e:
                         log.error(f"[OB11] 图片发送异常 → {contact}: {e}")
                         sent_ok = False
@@ -652,7 +694,7 @@ async def _handle_ob_api(data: dict):
                         _rm = None
                         try:
                             file_ok = await asyncio.to_thread(
-                                state.sender_instance.send_file, contact, img_path)
+                                sender.send_file, contact, img_path)
                             if file_ok:
                                 log.info(f"[OB11] 已作为文件发送至 {contact}")
                                 _rm = img_path
@@ -702,7 +744,7 @@ async def _handle_ob_api(data: dict):
 
                     if fpath and os.path.isfile(fpath):
                         file_ok = await asyncio.to_thread(
-                            state.sender_instance.send_file, contact, fpath)
+                            sender.send_file, contact, fpath)
                         if file_ok:
                             log.info(f"[OB11] 文件已发送至 {contact}: {os.path.basename(fpath)}")
                         else:
@@ -719,7 +761,7 @@ async def _handle_ob_api(data: dict):
                             pass
 
             elif seg_type == "face":
-                face_ok = await asyncio.to_thread(state.sender_instance.send_text, contact, "[表情]")
+                face_ok = await asyncio.to_thread(sender.send_text, contact, "[表情]")
                 if face_ok:
                     log.info(f"[OB11] 表情已发送至 {contact}")
                 else:
@@ -729,7 +771,7 @@ async def _handle_ob_api(data: dict):
 
         # 兜底：引用前缀没被任何文字段消费（如纯图片回复），单独发一条
         if quote_prefix:
-            prefix_ok = await asyncio.to_thread(state.sender_instance.send_text, contact, quote_prefix.rstrip())
+            prefix_ok = await asyncio.to_thread(sender.send_text, contact, quote_prefix.rstrip())
             if prefix_ok:
                 log.info(f"[OB11] 引用前缀已单独发送至 {contact}")
             else:
@@ -804,21 +846,29 @@ def make_message_event(message_type: str, user_id: int, message: list,
     return event
 
 
-def push_event(event: dict) -> bool:
+def push_event(event: dict, stop_requested) -> bool:
     """通过 WebSocket 客户端连接向 AstrBot 推送事件。"""
-    if not state._ob_ws or not state._ob_ws_loop:
+    ws, loop = state._ob_ws, state._ob_ws_loop
+    if stop_requested.is_set() or ws is None or loop is None or not loop.is_running():
         return False
     future = None
     try:
         future = asyncio.run_coroutine_threadsafe(
-            state._ob_ws.send(json.dumps(event, ensure_ascii=False)),
-            state._ob_ws_loop,
+            ws.send(json.dumps(event, ensure_ascii=False)), loop,
         )
-        future.result(timeout=5)
-        return True
+        while not stop_requested.is_set() and loop.is_running():
+            try:
+                future.result(timeout=0.5)
+                return True
+            except FutureTimeout:
+                if future.done():
+                    future.result()
+                    return True
+        future.cancel()
+        return False
     except Exception as e:
         if future is not None and not future.done():
-            future.cancel()  # Do not leave a timed-out write running after the caller retries.
+            future.cancel()
         log.warning(f"[OB11] 推送事件失败: {e}")
         return False
 

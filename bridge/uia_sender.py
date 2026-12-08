@@ -633,6 +633,22 @@ class UiaSender(BaseSender):
             return False  # 读不到就不敢说「是」
         return self._normalize_contact(cur) == self._normalize_contact(contact)
 
+    def _ensure_contact(self, contact: str) -> bool:
+        """自动切换时用当前会话标题确认目标，手动模式沿用已打开的会话。"""
+        if not self.search_enabled or not contact:
+            return True
+        try:
+            if self._is_chat_open(contact) or (
+                self._switch_to_contact(contact) and self._is_chat_open(contact)
+            ):
+                self._last_contact = contact
+                return True
+            cur = self._current_chat_title()
+            log.error(f"[UIA✗] 无法确认会话 '{contact}'（当前窗口 '{cur}'），放弃发送")
+        except Exception as e:
+            log.error(f"[UIA✗] 确认会话 '{contact}' 失败: {e}")
+        return False
+
     def _switch_to_contact(self, contact: str) -> bool:
         """
         按 config.SWITCH_METHOD 选择切换方式：
@@ -1017,27 +1033,8 @@ class UiaSender(BaseSender):
 
             self._activate()
 
-            # 切换到联系人（默认：先在左侧会话列表按名字点击，失败退回搜索）
-            # 用「当前会话标题」实际校验，不再依赖缓存 —— 避免你手动切了窗口后消息发错人
-            if self.search_enabled and contact:
-                if not self._is_chat_open(contact):
-                    if not self._switch_to_contact(contact):
-                        # ⚠️ 安全红线（2026-09-15 事故）：以前这里会「尝试在当前窗口发送」，
-                        # 结果定时任务的消息全掉进了当时打开的那个聊天（找不到目标会话名时
-                        # 就会走到这条分支）。宁可不发，也绝不发错人。
-                        cur = self._current_chat_title()
-                        log.error(
-                            f"[UIA✗] 无法切到 '{contact}'（当前窗口 '{cur}'），"
-                            f"为避免发错会话，放弃这次发送")
-                        return False
-                    # 切完再确认一次：搜索切有可能"回车了但界面没动"
-                    if not self._is_chat_open(contact):
-                        cur = self._current_chat_title()
-                        log.error(
-                            f"[UIA✗] 切换后当前会话仍是 '{cur}'，不是 '{contact}'，"
-                            f"放弃发送")
-                        return False
-                self._last_contact = contact
+            if not self._ensure_contact(contact):
+                return False
 
             # 定位输入框
             if not self._locate_input():
@@ -1129,10 +1126,8 @@ class UiaSender(BaseSender):
                     return False
                 self._activate()
 
-                if self.search_enabled and contact:
-                    if not self._is_chat_open(contact):
-                        self._switch_to_contact(contact)
-                    self._last_contact = contact
+                if not self._ensure_contact(contact):
+                    return False
 
                 # 复制图片到剪贴板
                 self._copy_image_to_clipboard(image_path)
@@ -1202,10 +1197,8 @@ class UiaSender(BaseSender):
                     return False
                 self._activate()
 
-                if self.search_enabled and contact:
-                    if not self._is_chat_open(contact):
-                        self._switch_to_contact(contact)
-                    self._last_contact = contact
+                if not self._ensure_contact(contact):
+                    return False
 
                 # 先清空输入框，避免把上次的残留一起发出去（也能让发送可校验）
                 self.clear_input()
@@ -1584,12 +1577,8 @@ class UiaSender(BaseSender):
                     return self.send_text(contact, text)
                 self._activate()
 
-                if self.search_enabled and contact:
-                    if not self._is_chat_open(contact):
-                        if not self._switch_to_contact(contact):
-                            log.warning(f"引用：无法切到 '{contact}'，降级普通发送")
-                            return self.send_text(contact, text)
-                    self._last_contact = contact
+                if not self._ensure_contact(contact):
+                    return False
 
                 # 预清场：上次调用若在「已点引用但未发出」时中断，输入框会
                 # 残留引用节点 —— 带着错误的引用头降级发送比不发更糟。

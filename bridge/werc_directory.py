@@ -115,7 +115,7 @@ class ConversationDirectory:
             return 0
         cached = self._account(account)
         previous = cached.get('directory', {})
-        directory = dict(previous) if friends_only else {}
+        directory = {}
         validated = False
         for item in rows:
             if not isinstance(item, dict):
@@ -126,11 +126,16 @@ class ConversationDirectory:
                 continue
             validated = True
             kind = directory_kind(category, username)
-            if not kind or (friends_only and username in directory and directory[username]['kind'] != 'friend'):
+            old = previous.get(username)
+            if not kind or (friends_only and old and old['kind'] != 'friend'):
                 continue
             row = named_row(kind, username, item.get('nickname'), item.get('remark'))
-            old = previous.get(username)
             directory[username] = old if old and old['kind'] == kind and not display_name(row) else row
+        if friends_only:
+            if not directory:
+                return 0
+            # The fallback snapshot only replaces friends.
+            directory.update((username, row) for username, row in previous.items() if row['kind'] != 'friend')
         if validated:
             self._save(account, {**cached, 'directory': directory})
         return sum(row['kind'] == 'group' and bool(display_name(row)) for row in directory.values()) if validated else 0

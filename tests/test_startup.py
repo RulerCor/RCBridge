@@ -1,8 +1,13 @@
-"""Check the Windows logon command without touching the real startup registry."""
+"""Exercise desktop startup settings with synthetic profiles and registry calls."""
+from io import BytesIO
+import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
+from threading import Lock
+from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from desktop import desktop_service as desktop
 
@@ -42,3 +47,51 @@ class LogonStartupTest(unittest.TestCase):
             with patch.object(desktop.winreg, 'CreateKeyEx') as create, self.assertRaises(ValueError):
                 startup.set_enabled(True)
             create.assert_not_called()
+
+
+class StartupSettingsTest(unittest.TestCase):
+    def test_registry_read_failure_does_not_block_profile_settings(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'config.json'
+            path.write_text('{"web_port": 18766}', encoding='utf8')
+            logon = Mock(spec=desktop.LogonStartup)
+            logon.enabled.side_effect = PermissionError('Startup registry unavailable')
+            modules = {
+                'config': SimpleNamespace(CONFIG_FILE=path),
+                'state': SimpleNamespace(),
+                'web_panel': SimpleNamespace(
+                    WebHandler=object,
+                    _read_config=lambda: json.loads(path.read_text(encoding='utf8')),
+                    _atomic_write_json=lambda target, data: target.write_text(json.dumps(data), encoding='utf8'),
+                ),
+                'werc_adapter': SimpleNamespace(WeRC=object),
+            }
+            with patch.dict(sys.modules, modules):
+                panel = desktop.make_handler('synthetic-session', logon)()
+            panel.path = '/api/startup'
+            panel.headers = {'X-RCBridge-Session': 'synthetic-session'}
+            panel.server = SimpleNamespace(edit_lock=Lock())
+            panel.send_json = Mock()
+
+            with self.subTest(method='GET'):
+                panel.do_GET()
+                panel.send_json.assert_called_once_with({
+                    'ok': True, 'launch_at_logon': None,
+                    'auto_start_bridge': False, 'window_close_behavior': 'tray',
+                })
+
+            persisted = {'web_port': 18766}
+            for change, expected in (
+                ({'auto_start_bridge': True}, {'auto_start_bridge': True, 'window_close_behavior': 'tray'}),
+                ({'window_close_behavior': 'exit'}, {'auto_start_bridge': True, 'window_close_behavior': 'exit'}),
+            ):
+                with self.subTest(change=change):
+                    body = json.dumps(change).encode('utf8')
+                    panel.headers['Content-Length'] = str(len(body))
+                    panel.rfile = BytesIO(body)
+                    panel.send_json.reset_mock()
+                    panel.do_POST()
+                    persisted.update(change)
+                    self.assertEqual(json.loads(path.read_text(encoding='utf8')), persisted)
+                    panel.send_json.assert_called_once_with({'ok': True, 'launch_at_logon': None, **expected})
+            logon.set_enabled.assert_not_called()

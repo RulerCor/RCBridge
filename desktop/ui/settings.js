@@ -15,13 +15,14 @@ async function updateStartup(control) {
     if (!r.ok || !data.ok) throw Error(data.error || '无法读取启动与关闭设置');
     startupState = data;
     startupFeedback.textContent = control ? '已保存。' : '更改后自动保存。';
+    if (data.launch_at_logon === null) startupFeedback.textContent += '无法读取 Windows 登录自启设置。';
   } catch (e) {
     startupFeedback.textContent = e.message;
   } finally {
     for (const input of startupControls) {
       if (input.type === 'checkbox') input.checked = startupState?.[input.id] === true;
       else input.value = startupState?.[input.id] ?? 'tray';
-      input.disabled = !startupState;
+      input.disabled = !startupState || startupState[input.id] === null;
     }
     startupBusy = false;
   }
@@ -52,6 +53,8 @@ const connectionFields = {
     ['web_port', '本机控制端口', 'number'],
   ],
 };
+// Match the bridge defaults when an older profile omits these selectors.
+const legacyConnectionDefaults = {message_source:'weflow', send_method:'uia'};
 const setting = key => document.getElementById('cfg_' + key);
 
 function renderConnectionFields(cfg) {
@@ -77,7 +80,7 @@ function renderConnectionFields(cfg) {
         // Preserve a legacy value rather than silently overwriting it on save.
         input.add(new Option(String(value), value));
       }
-      input.value = Array.isArray(value) ? value.join(', ') : (value ?? (options ? 'werc' : ''));
+      input.value = Array.isArray(value) ? value.join(', ') : (value ?? legacyConnectionDefaults[key] ?? '');
       field.append(label, input);
       return field;
     });

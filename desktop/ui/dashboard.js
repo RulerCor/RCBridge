@@ -1,7 +1,10 @@
 const labels = {werc:'WeRC',alpha:'Alpha',weflow:'WeFlow',uia:'Windows UIA',alpha_api:'Alpha API'};
 const byId = id => document.getElementById(id);
+let dashboardRequest = 0;
 async function refreshDashboard(){
+  const request = ++dashboardRequest;
   try {const r=await fetch('/status'); if(!r.ok) throw Error(r.status);const s=await r.json();
+    if(request!==dashboardRequest) return;
     byId('statusText').textContent=s.running?(s.paused?'已暂停':'运行中'):'未运行';
     byId('recvStatus').textContent=labels[s.message_source]||s.message_source;
     byId('recvDetail').textContent=s.weflow_connected?'接收接口已连接':'接收接口未连接';
@@ -11,7 +14,7 @@ async function refreshDashboard(){
     byId('displayVersion').textContent=s.project_version||'';
     const el=byId('log'),follow=el.scrollHeight-el.scrollTop-el.clientHeight<40;
     el.textContent=s.log||'暂无记录。配置消息源后，点击「启动桥接」。';if(follow)el.scrollTop=el.scrollHeight;
-  }catch(e){byId('statusText').textContent='控制端未连接'}
+  }catch(e){if(request===dashboardRequest) byId('statusText').textContent='控制端未连接'}
 }
 async function action(cmd){try{const r=await fetch('/'+cmd,{method:'POST'});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||r.status);await refreshDashboard()}catch(e){toast(e.message,'error')}}
 const [tab]=location.hash.slice(1).split('/');switchTab(['settings','members'].includes(tab)?tab:'dashboard');

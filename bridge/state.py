@@ -266,7 +266,8 @@ def next_message_id() -> int:
 def remember_message(mid: int, sender: str, content: str, contact: str,
                      user_id=None, group_id=None, is_group: bool = False, werc_quote=None,
                      native_key=None, segments=None, native_media=None, ts=None,
-                     quote_preview=None, native_position=None, native_type=None) -> None:
+                     quote_preview=None, native_position=None, native_type=None,
+                     werc_account=None, native_images=None) -> None:
     """记录一条已推送消息，供后续 reply 段 / get_msg 回查。"""
     with _msg_lock:
         _msg_store[int(mid)] = {
@@ -277,12 +278,14 @@ def remember_message(mid: int, sender: str, content: str, contact: str,
             "group_id": group_id,
             "is_group": bool(is_group),
             "werc_quote": werc_quote,
+            "werc_account": werc_account,
             "native_key": native_key,
             "native_position": native_position,
             "native_type": native_type,
             "segments": segments,
             "ts": ts or _time.time(),
             "native_media": native_media,
+            "native_images": native_images,
             "quote_preview": quote_preview,
         }
         if len(_msg_store) > _MSG_STORE_MAX:
@@ -300,6 +303,9 @@ def _werc_locator_db():
             mid INTEGER PRIMARY KEY, account TEXT NOT NULL, peer TEXT NOT NULL,
             server_id TEXT NOT NULL, position INTEGER NOT NULL,
             UNIQUE (account, peer, server_id, position))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS quote_anchors (
+            mid INTEGER PRIMARY KEY, account TEXT NOT NULL, peer TEXT NOT NULL,
+            server_id TEXT NOT NULL, position INTEGER NOT NULL)''')
     except sqlite3.Error:
         db.close()
         raise
@@ -316,6 +322,9 @@ def werc_locator(account, *, mid=None, key=None):
             # The OneBot ID is globally unique. The send path checks scope before using this locator.
             rows = db.execute('SELECT mid, account, peer, server_id, position FROM locations '
                               'WHERE mid=?', (mid,)).fetchall()
+            if not rows:
+                rows = db.execute('SELECT mid, account, peer, server_id, position FROM quote_anchors '
+                                  'WHERE mid=?', (mid,)).fetchall()
         elif mid is not None:
             rows = db.execute('SELECT mid, account, peer, server_id, position FROM locations '
                               'WHERE account=? AND mid=?', (account, mid)).fetchall()
@@ -325,6 +334,13 @@ def werc_locator(account, *, mid=None, key=None):
         identity, account, peer, server_id, position = rows[0]
         return identity, (account, peer, server_id), position
     return None
+
+
+def remember_werc_quote_anchor(mid, quote):
+    """Map a combined event to its original quote target for outbound replies."""
+    with closing(_werc_locator_db()) as db, db:
+        db.execute('INSERT INTO quote_anchors VALUES (?, ?, ?, ?, ?)',
+                   (mid, quote['account_id'], quote['username'], quote['server_id'], quote['position']))
 
 
 def werc_message_id(key, position):

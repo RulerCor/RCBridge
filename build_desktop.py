@@ -61,7 +61,20 @@ def build(out):
             encoding='ascii',
         )
         subprocess.run([str(csc),'/nologo','/target:winexe','/platform:x64','/utf8output','/win32icon:'+str(HERE/'assets/icon.ico'),'/out:'+str(out/'RCBridge.exe'),'/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','/reference:System.Web.Extensions.dll',*['/reference:'+str(f) for f in out.glob('Microsoft.Web.*.dll')],str(HERE/'Workstation.cs'),str(metadata)],check=True)
-    if (ROOT/'README.md').exists():shutil.copy2(ROOT/'README.md',out/'使用说明.md')
+    repo_url = 'https://github.com/RulerCor/RCBridge'
+    doc_url = repo_url + '/blob/main/docs/'
+    manual = (ROOT/'README.md').read_text(encoding='utf-8')
+    manual = manual.replace('](../../releases)', f']({repo_url}/releases)')
+    manual = manual.replace('](docs/版号与存档.md)', f']({doc_url}版号与存档.md)')
+    (out/'使用说明.md').write_text(manual, encoding='utf-8')
+    docs = out/'docs'
+    docs.mkdir()
+    guide = (ROOT/'docs/使用指南.md').read_text(encoding='utf-8')
+    guide = guide.replace('](../README.md#', '](../使用说明.md#')
+    for name in ['版号与存档.md', 'Alpha接入说明.md']:
+        guide = guide.replace(f']({name})', f']({doc_url}{name})')
+    (docs/'使用指南.md').write_text(guide, encoding='utf-8')
+    shutil.copy2(ROOT/'LICENSE',out/'LICENSE')
     shutil.copy2(ROOT/'CHANGELOG.md',out/'CHANGELOG.md')
     return out
 

@@ -1,16 +1,35 @@
-MIT License
+MIT Non-Commercial License (MITNC) 1.0
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
-Copyright (c) 2026
+Copyright (c) 2026 RulerCor
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+of this software and associated documentation files (the "Software"), to use,
+copy, modify, merge, publish, and distribute the Software, and to permit
+recipients to do the same, solely for Non-Commercial Purposes, subject to the
+following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. "Non-Commercial Purposes" means purposes not primarily intended for or
+   directed toward commercial advantage or monetary compensation. Selling,
+   offering paid access to, or using the Software as part of commercial
+   operations requires separate permission from the applicable copyright holder.
+
+2. The above copyright notice and this permission notice shall be included
+   in all copies or substantial portions of the Software.
+
+3. This license applies only to material the copyright holder has the right
+   to license under these terms. Material covered by a separate license or
+   notice retains its own terms. This license does not limit rights already
+   granted under a separate license.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED.
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+Project scope
+
+The license covers original RCBridge source code and documentation by RulerCor. Third-party dependencies, adapters' upstream components and accompanying runtimes keep their respective terms.

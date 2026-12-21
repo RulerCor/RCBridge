@@ -85,3 +85,9 @@ py -3.13 -m venv .venv
 ```
 
 [版号与存档 / Versioning and archives (Chinese)](docs/版号与存档.md)
+
+## 许可证 · License
+
+RulerCor 有权授权的原创内容采用 [MITNC 1.0](LICENSE)，限非商业用途。第三方内容保留各自的许可证。
+
+Original material owned by RulerCor is available under [MITNC 1.0](LICENSE) for non-commercial use. Third-party material retains its own terms.
